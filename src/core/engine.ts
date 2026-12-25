@@ -75,6 +75,8 @@ function toSummaryEntry(record: IssueRecord): ReloopSummaryEntry {
   };
 }
 
+const UNSAFE_MAP_KEY_RE = /^(__proto__|constructor|prototype|\$)|\./;
+
 function normalizeRecordMap(
   input: Record<string, string | undefined> | undefined,
   maxValLen = 120,
@@ -83,7 +85,7 @@ function normalizeRecordMap(
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(input)) {
     const key = k.trim();
-    if (!key || !v) continue;
+    if (!key || !v || UNSAFE_MAP_KEY_RE.test(key)) continue;
     const val = clipString(v, maxValLen).value;
     if (val) out[key] = val;
   }
@@ -255,8 +257,12 @@ export function createReloop<
     let nextStatus: IssueStatus | undefined;
     let nextResolvedAt: string | null | undefined;
     let nextExpiresAt: string | null | undefined;
+    let clearResolutionFields = false;
     let reopened = false;
     let pushTriageEntry: TriageLogEntry | undefined;
+
+    const effectiveLastSeenIso =
+      new Date(existing.lastSeenAt).getTime() > now.getTime() ? existing.lastSeenAt : nowIso;
 
     if (existing.status === "resolved") {
       // Revision-aware auto-reopen: pre-fix stragglers do NOT reopen a resolved issue.
@@ -267,6 +273,7 @@ export function createReloop<
 
       if (!isPreFixStraggler) {
         reopened = true;
+        clearResolutionFields = true;
         nextStatus = "open";
         nextResolvedAt = null;
         nextExpiresAt = null;
@@ -285,7 +292,7 @@ export function createReloop<
           kind: existing.kind,
           status: "ignored",
           resolvedAt: existing.resolvedAt,
-          lastSeenAt: nowIso,
+          lastSeenAt: effectiveLastSeenIso,
         },
         retention,
         now,
@@ -297,13 +304,14 @@ export function createReloop<
       {
         title,
         summary,
-        lastSeenAt: nowIso,
+        lastSeenAt: effectiveLastSeenIso,
         incOccurrence: 1,
         ...(cleanedMeta.truncated ? { incTruncated: 1 } : {}),
         ...(shouldAddActor ? { addActorId: actorId } : {}),
         ...(nextStatus ? { status: nextStatus } : {}),
         ...(nextResolvedAt !== undefined ? { resolvedAt: nextResolvedAt } : {}),
         ...(nextExpiresAt !== undefined ? { expiresAt: nextExpiresAt } : {}),
+        ...(clearResolutionFields ? { fixCommit: null, resolvedRevision: null } : {}),
         pushSample: sample,
         maxSamples: limits.maxSamples,
         ...(eventKey ? { pushEventKey: eventKey, maxEventKeys: limits.maxEventKeys } : {}),
@@ -472,13 +480,17 @@ export function createReloop<
       patch.resolutionNote !== undefined ? clipString(patch.resolutionNote, 500).value : undefined;
 
     let preFixRevisions: string[] | undefined;
-    if (patch.status === "resolved") {
+    if (patch.status === "resolved" && resolvedRevision) {
+      // Only suppress pre-fix stragglers when a concrete resolvedRevision is declared;
+      // resolving from the UI without a target revision must still reopen on recurrence.
       const seen = new Set<string>(existing.preFixRevisions);
       for (const s of existing.samples) {
         if (s.appRevision) seen.add(s.appRevision);
       }
-      if (resolvedRevision) seen.delete(resolvedRevision);
+      seen.delete(resolvedRevision);
       preFixRevisions = [...seen].slice(-20);
+    } else if (patch.status === "resolved") {
+      preFixRevisions = [];
     }
 
     const expiresAt = computeExpiresAt(

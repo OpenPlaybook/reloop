@@ -79,50 +79,25 @@ function toIsoOrNull(value: unknown): string | null {
 }
 
 function fromSampleDoc(raw: Record<string, unknown>): IssueSample {
-  const actorObj =
+  const actor =
     raw.actor && typeof raw.actor === "object" && !Array.isArray(raw.actor)
       ? (raw.actor as { id?: string; label?: string })
       : undefined;
-  const legacyActorId = typeof raw.actorId === "string" ? raw.actorId : undefined;
-  const legacyActorName = typeof raw.actorName === "string" ? raw.actorName : undefined;
-  const actor =
-    actorObj && (actorObj.id || actorObj.label)
-      ? actorObj
-      : legacyActorId || legacyActorName
-        ? {
-            ...(legacyActorId ? { id: legacyActorId } : {}),
-            ...(legacyActorName ? { label: legacyActorName } : {}),
-          }
-        : undefined;
-
-  const refsObj =
+  const refs =
     raw.refs && typeof raw.refs === "object" && !Array.isArray(raw.refs)
       ? (raw.refs as Record<string, string>)
       : undefined;
-  let refs = refsObj;
-  if (!refs) {
-    const legacyRefs: Record<string, string> = {};
-    if (typeof raw.schoolId === "string" && raw.schoolId) legacyRefs.schoolId = raw.schoolId;
-    if (typeof raw.opusId === "string" && raw.opusId) legacyRefs.opusId = raw.opusId;
-    if (typeof raw.playId === "string" && raw.playId) legacyRefs.playId = raw.playId;
-    if (Object.keys(legacyRefs).length > 0) refs = legacyRefs;
-  }
-
-  const refLabelsObj =
+  const refLabels =
     raw.refLabels && typeof raw.refLabels === "object" && !Array.isArray(raw.refLabels)
       ? (raw.refLabels as Record<string, string>)
       : undefined;
-  let refLabels = refLabelsObj;
-  if (!refLabels && typeof raw.schoolName === "string" && raw.schoolName) {
-    refLabels = { schoolId: raw.schoolName };
-  }
 
   return {
     at: toIso(raw.at, new Date(0).toISOString()),
     summary: String(raw.summary ?? ""),
-    ...(actor ? { actor } : {}),
-    ...(refs ? { refs } : {}),
-    ...(refLabels ? { refLabels } : {}),
+    ...(actor && (actor.id || actor.label) ? { actor } : {}),
+    ...(refs && Object.keys(refs).length > 0 ? { refs } : {}),
+    ...(refLabels && Object.keys(refLabels).length > 0 ? { refLabels } : {}),
     ...(typeof raw.appRevision === "string" && raw.appRevision
       ? { appRevision: raw.appRevision }
       : {}),
@@ -156,11 +131,7 @@ function fromMongoDoc(doc: Record<string, unknown>): IssueRecord {
     : [];
   const actorIds = Array.isArray(doc.actorIds) ? doc.actorIds.map(String) : [];
   const affectedActorCount =
-    typeof doc.affectedActorCount === "number"
-      ? doc.affectedActorCount
-      : typeof doc.affectedUserCount === "number"
-        ? doc.affectedUserCount
-        : actorIds.length;
+    typeof doc.affectedActorCount === "number" ? doc.affectedActorCount : actorIds.length;
   const source: IssueSource =
     (doc.source as IssueSource) ??
     (kind === "user_feedback" ? "user" : kind === "meta_feedback" ? "agent" : "runtime");
@@ -379,14 +350,16 @@ export function createMongoStore(options: MongoStoreOptions): IssueStore {
       if (!parsed.ok) return { matched: false, record: null };
 
       const setPatch: Record<string, unknown> = {};
+      const unsetPatch: Record<string, 1> = {};
       const incPatch: Record<string, number> = {};
       const pushPatch: Record<string, unknown> = {};
-      const addToSetPatch: Record<string, unknown> = {};
 
       if (patch.status !== undefined) setPatch.status = patch.status;
       if (patch.resolutionNote !== undefined) setPatch.resolutionNote = patch.resolutionNote;
-      if (patch.fixCommit !== undefined) setPatch.fixCommit = patch.fixCommit;
-      if (patch.resolvedRevision !== undefined) setPatch.resolvedRevision = patch.resolvedRevision;
+      if (patch.fixCommit === null) unsetPatch.fixCommit = 1;
+      else if (patch.fixCommit !== undefined) setPatch.fixCommit = patch.fixCommit;
+      if (patch.resolvedRevision === null) unsetPatch.resolvedRevision = 1;
+      else if (patch.resolvedRevision !== undefined) setPatch.resolvedRevision = patch.resolvedRevision;
       if (patch.preFixRevisions !== undefined) setPatch.preFixRevisions = patch.preFixRevisions;
       if (patch.resolvedAt !== undefined) {
         setPatch.resolvedAt = patch.resolvedAt ? new Date(patch.resolvedAt) : null;
@@ -401,10 +374,6 @@ export function createMongoStore(options: MongoStoreOptions): IssueStore {
 
       if (patch.incOccurrence) incPatch.occurrenceCount = patch.incOccurrence;
       if (patch.incTruncated) incPatch.truncatedSampleCount = patch.incTruncated;
-      if (patch.addActorId) {
-        addToSetPatch.actorIds = patch.addActorId;
-        incPatch.affectedActorCount = 1;
-      }
 
       if (patch.pushSample) {
         pushPatch.samples = {
@@ -427,9 +396,9 @@ export function createMongoStore(options: MongoStoreOptions): IssueStore {
 
       const update: Record<string, unknown> = {};
       if (Object.keys(setPatch).length > 0) update.$set = setPatch;
+      if (Object.keys(unsetPatch).length > 0) update.$unset = unsetPatch;
       if (Object.keys(incPatch).length > 0) update.$inc = incPatch;
       if (Object.keys(pushPatch).length > 0) update.$push = pushPatch;
-      if (Object.keys(addToSetPatch).length > 0) update.$addToSet = addToSetPatch;
 
       const filter: Record<string, unknown> = { _id: parsed.value };
       if (opts?.ifEventKeyAbsent) {
@@ -441,6 +410,13 @@ export function createMongoStore(options: MongoStoreOptions): IssueStore {
       if (result.matchedCount === 0) {
         const current = await collection.findOne({ _id: parsed.value });
         return { matched: false, record: current ? fromMongoDoc(current) : null };
+      }
+      if (patch.addActorId) {
+        // Atomic guarded increment guarantees affectedActorCount never over-counts under concurrency.
+        await collection.updateOne(
+          { _id: parsed.value, actorIds: { $ne: patch.addActorId } },
+          { $addToSet: { actorIds: patch.addActorId }, $inc: { affectedActorCount: 1 } },
+        );
       }
       const updated = await collection.findOne({ _id: parsed.value });
       return { matched: true, record: updated ? fromMongoDoc(updated) : null };

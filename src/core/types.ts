@@ -100,8 +100,8 @@ export type IssueRecord<
   severity: IssueSeverity;
   status: IssueStatus;
   resolutionNote: string;
-  fixCommit?: string;
-  resolvedRevision?: string;
+  fixCommit?: string | null;
+  resolvedRevision?: string | null;
   preFixRevisions: string[];
   resolvedAt: string | null;
   expiresAt: string | null;
@@ -211,8 +211,8 @@ export type ReloopMetaInput<
 export type ReloopUpdateInput = {
   status: IssueStatus;
   resolutionNote?: string;
-  fixCommit?: string;
-  resolvedRevision?: string;
+  fixCommit?: string | null;
+  resolvedRevision?: string | null;
 };
 
 export type ReloopUpdateContext = {
@@ -336,8 +336,8 @@ export type StoreCreateInput = Omit<IssueRecord, "id">;
 export type StorePatchInput = {
   status?: IssueStatus;
   resolutionNote?: string;
-  fixCommit?: string;
-  resolvedRevision?: string;
+  fixCommit?: string | null;
+  resolvedRevision?: string | null;
   preFixRevisions?: string[];
   resolvedAt?: string | null;
   expiresAt?: string | null;

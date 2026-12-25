@@ -99,6 +99,7 @@ async function callProject(
     ts,
     method,
     pathAndQuery: normalizedPath,
+    actor,
     body,
   });
 

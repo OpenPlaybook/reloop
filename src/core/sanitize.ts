@@ -1,14 +1,30 @@
 import type { ReloopLimits } from "./types.js";
 
 const SECRET_KEY_RE =
-  /(secret|token|password|passwd|authorization|cookie|credential|api[_-]?key|mongodb[_-]?uri|private[_-]?key)/i;
+  /(^auth$|secret|token|password|passwd|authorization|cookie|credential|api[_-]?key|access[_-]?key|mongodb[_-]?uri|connection[_-]?string|private[_-]?key|session[_-]?id|\bjwt\b|\bdsn\b)/i;
+
+const UNSAFE_KEY_RE = /^(__proto__|constructor|prototype|\$)|\./;
+
+const SECRET_VALUE_PATTERNS: RegExp[] = [
+  /mongodb(?:\+srv)?:\/\/[^\s"'`]+/gi,
+  /\bBearer\s+[A-Za-z0-9._\-]{12,}/gi,
+  /\bsk-[A-Za-z0-9_\-]{16,}/g,
+];
+
+function redactStringValue(raw: string): string {
+  let out = raw;
+  for (const re of SECRET_VALUE_PATTERNS) {
+    out = out.replace(re, "[redacted]");
+  }
+  return out;
+}
 
 export function clipString(
   value: string | null | undefined,
   maxLen: number,
 ): { value: string; truncated: boolean } {
   if (!value) return { value: "", truncated: false };
-  const trimmed = String(value).trim();
+  const trimmed = redactStringValue(String(value).trim());
   if (trimmed.length > maxLen) {
     return { value: `${trimmed.slice(0, maxLen - 1)}…`, truncated: true };
   }
@@ -47,7 +63,7 @@ export function sanitizeValue(
     let truncated = entries.length > limits.maxMetadataKeys;
     const out: Record<string, unknown> = {};
     for (const [key, item] of entries.slice(0, limits.maxMetadataKeys)) {
-      if (SECRET_KEY_RE.test(key)) continue;
+      if (SECRET_KEY_RE.test(key) || UNSAFE_KEY_RE.test(key)) continue;
       const cleaned = sanitizeValue(item, limits, depth + 1);
       if (cleaned.truncated) truncated = true;
       out[key] = cleaned.value;

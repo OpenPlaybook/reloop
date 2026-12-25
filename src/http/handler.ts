@@ -3,6 +3,7 @@ import {
   META_ACTIONS,
   META_SCOPES,
   RELOOP_KINDS,
+  RELOOP_SEVERITIES,
   RELOOP_SORTS,
   RELOOP_SOURCES,
   RELOOP_STATUSES,
@@ -97,12 +98,14 @@ export function createReloopHttpHandler<
       }
     }
 
+    const actorHeader = request.headers.get(RELOOP_ACTOR_HEADER)?.trim() || "";
     const authorized = verifyReloopRequest({
       secret,
       ts: request.headers.get(RELOOP_TS_HEADER),
       sig: request.headers.get(RELOOP_SIG_HEADER),
       method,
       pathAndQuery,
+      actor: actorHeader,
       body: rawBody,
       maxDriftSeconds: options.maxDriftSeconds,
     });
@@ -110,7 +113,7 @@ export function createReloopHttpHandler<
       return json({ ok: false, error: "unauthorized" }, 401);
     }
 
-    const actor = request.headers.get(RELOOP_ACTOR_HEADER)?.trim() || "agent:cli";
+    const actor = actorHeader || "agent:cli";
 
     try {
       if (method === "GET" && normalizedPath === "/schema") {
@@ -143,7 +146,7 @@ export function createReloopHttpHandler<
           metaScope: asEnum<MetaScope>(sp.get("metaScope") ?? sp.get("scope"), META_SCOPES),
           revision: sp.get("revision")?.trim() || undefined,
           since: sp.get("since")?.trim() || undefined,
-          q: sp.get("q")?.trim() || undefined,
+          q: sp.get("q")?.trim().slice(0, 200) || undefined,
           refs: Object.keys(refs).length > 0 ? (refs as Partial<Record<TRefKey, string>>) : undefined,
           sort: asEnum<IssueSort>(sp.get("sort"), RELOOP_SORTS) ?? "recent",
           page: Number.isSafeInteger(page) && page > 0 ? page : 1,
@@ -193,7 +196,10 @@ export function createReloopHttpHandler<
             summary,
             domain: typeof body.domain === "string" ? (body.domain as TDomain) : undefined,
             area: typeof body.area === "string" ? (body.area as TArea) : undefined,
-            severity: (body.severity as IssueSeverity | undefined) ?? "low",
+            severity: asEnum<IssueSeverity>(
+              typeof body.severity === "string" ? body.severity : null,
+              RELOOP_SEVERITIES,
+            ) ?? "low",
             source: "agent",
             targetCode: typeof metaObj.targetCode === "string" ? metaObj.targetCode : undefined,
             targetFingerprint:
@@ -243,7 +249,10 @@ export function createReloopHttpHandler<
           code,
           title,
           summary: typeof body.summary === "string" ? body.summary : undefined,
-          severity: body.severity as IssueSeverity | undefined,
+          severity: asEnum<IssueSeverity>(
+            typeof body.severity === "string" ? body.severity : null,
+            RELOOP_SEVERITIES,
+          ),
           fingerprint: typeof body.fingerprint === "string" ? body.fingerprint : undefined,
           eventKey: typeof body.eventKey === "string" ? body.eventKey : undefined,
           actor: { id: actor },
@@ -270,7 +279,12 @@ export function createReloopHttpHandler<
 
       const idMatch = normalizedPath.match(/^\/issues\/([^/]+)$/);
       if (idMatch) {
-        const id = decodeURIComponent(idMatch[1]!);
+        let id: string;
+        try {
+          id = decodeURIComponent(idMatch[1]!);
+        } catch {
+          return json({ ok: false, error: "invalid_issue_id" }, 400);
+        }
         if (method === "GET") {
           const item = await options.reloop.getById(id);
           if (!item) return json({ ok: false, error: "issue_not_found" }, 404);

@@ -105,6 +105,21 @@ test("reloop engine: dedup, truncation tracking, revision-aware reopen, rolling 
   assert.equal(afterReopen?.status, "open");
   assert.equal(afterReopen?.expiresAt, null);
 
+  // Resolving without resolvedRevision must still reopen on recurrence on current revision
+  const uiResolved = await reloop.update(issue.id, { status: "resolved" }, { actor: "admin", actorType: "admin" });
+  assert.equal(uiResolved?.status, "resolved");
+  const reopenNoRev = await reloop.reportStrict({
+    kind: "runtime_bug",
+    domain: "billing",
+    area: "api",
+    code: "billing.api.timeout",
+    title: "Billing timeout",
+    summary: "reoccur_without_rev",
+    appRevision: "rev-new",
+  });
+  assert.equal(reopenNoRev.reopened, true);
+  assert.equal((await reloop.getById(issue.id))?.resolvedRevision, undefined);
+
   // Ignored business issue keeps rolling expiresAt from lastSeenAt
   const ignored = await reloop.update(issue.id, { status: "ignored" }, { actor: "human", actorType: "human" });
   const firstExpiry = new Date(ignored!.expiresAt!).getTime();
@@ -157,9 +172,9 @@ test("reloop http handler: HMAC fail-closed, 503 when unconfigured, protectedKin
   const r401 = await handler(new Request("https://example.com/api/internal/reloop/summary"), "/summary");
   assert.equal(r401.status, 401);
 
-  // Signed GET /schema -> 200
+  // Signed GET /schema -> 200 (with signed actor header)
   const ts = String(Math.floor(Date.now() / 1000));
-  const sig = signReloopRequest({ secret, ts, method: "GET", pathAndQuery: "/schema", body: "" });
+  const sig = signReloopRequest({ secret, ts, method: "GET", pathAndQuery: "/schema", actor: "agent:ci", body: "" });
   const rSchema = await handler(
     new Request("https://example.com/api/internal/reloop/schema", {
       headers: { [RELOOP_TS_HEADER]: ts, [RELOOP_SIG_HEADER]: sig, [RELOOP_ACTOR_HEADER]: "agent:ci" },
@@ -167,6 +182,22 @@ test("reloop http handler: HMAC fail-closed, 503 when unconfigured, protectedKin
     "/schema",
   );
   assert.equal(rSchema.status, 200);
+  // Tampering with x-reloop-actor invalidates HMAC -> 401
+  const rSpoof = await handler(
+    new Request("https://example.com/api/internal/reloop/schema", {
+      headers: { [RELOOP_TS_HEADER]: ts, [RELOOP_SIG_HEADER]: sig, [RELOOP_ACTOR_HEADER]: "agent:spoofed" },
+    }),
+    "/schema",
+  );
+  assert.equal(rSpoof.status, 401);
+  // Non-canonical trailing garbage on hex signature must fail -> 401
+  const rGarbageSig = await handler(
+    new Request("https://example.com/api/internal/reloop/schema", {
+      headers: { [RELOOP_TS_HEADER]: ts, [RELOOP_SIG_HEADER]: `${sig}!xyz`, [RELOOP_ACTOR_HEADER]: "agent:ci" },
+    }),
+    "/schema",
+  );
+  assert.equal(rGarbageSig.status, 401);
   const schemaJson = (await rSchema.json()) as { policy: { protectedKinds: string[] }; currentRevision: string };
   assert.deepEqual(schemaJson.policy.protectedKinds, ["user_feedback"]);
   assert.equal(schemaJson.currentRevision, "rev-1");

@@ -128,8 +128,10 @@ export function createSqliteStore(options: SqliteStoreOptions): IssueStore & { c
 
       if (patch.status !== undefined) doc.status = patch.status;
       if (patch.resolutionNote !== undefined) doc.resolutionNote = patch.resolutionNote;
-      if (patch.fixCommit !== undefined) doc.fixCommit = patch.fixCommit;
-      if (patch.resolvedRevision !== undefined) doc.resolvedRevision = patch.resolvedRevision;
+      if (patch.fixCommit === null) delete doc.fixCommit;
+      else if (patch.fixCommit !== undefined) doc.fixCommit = patch.fixCommit;
+      if (patch.resolvedRevision === null) delete doc.resolvedRevision;
+      else if (patch.resolvedRevision !== undefined) doc.resolvedRevision = patch.resolvedRevision;
       if (patch.preFixRevisions !== undefined) doc.preFixRevisions = [...patch.preFixRevisions];
       if (patch.resolvedAt !== undefined) doc.resolvedAt = patch.resolvedAt;
       if (patch.expiresAt !== undefined) doc.expiresAt = patch.expiresAt;
