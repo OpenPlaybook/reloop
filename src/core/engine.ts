@@ -1,0 +1,640 @@
+import { computeExpiresAt, resolveRetentionPolicy } from "./retention.js";
+import { clipString, sanitizeMetadata } from "./sanitize.js";
+import {
+  META_ACTIONS,
+  META_SCOPES,
+  RELOOP_KINDS,
+  RELOOP_STATUSES,
+  ReloopError,
+  type IssueActor,
+  type IssueKind,
+  type IssueRecord,
+  type IssueSample,
+  type IssueSource,
+  type IssueStatus,
+  type MetaFeedbackDetails,
+  type PublicIssueItem,
+  type ReloopConfig,
+  type ReloopLimits,
+  type ReloopListPayload,
+  type ReloopListQuery,
+  type ReloopMetaInput,
+  type ReloopPolicy,
+  type ReloopRefSchema,
+  type ReloopReportInput,
+  type ReloopSchemaPayload,
+  type ReloopSummaryEntry,
+  type ReloopSummaryPayload,
+  type ReloopUpdateContext,
+  type ReloopUpdateInput,
+  type TriageLogEntry,
+} from "./types.js";
+
+export const RELOOP_SDK_VERSION = "0.1.0";
+
+const DEFAULT_LIMITS: ReloopLimits = {
+  maxSamples: 10,
+  maxActors: 50,
+  maxEventKeys: 200,
+  maxTriageLog: 20,
+  maxMetadataDepth: 3,
+  maxMetadataKeys: 24,
+  maxArrayItems: 20,
+  maxStringLength: 400,
+};
+
+const DEFAULT_PAGE_SIZE = 30;
+const MS_PER_DAY = 86_400_000;
+
+export function toPublicIssueItem<
+  TDomain extends string,
+  TArea extends string,
+  TRefKey extends string,
+>(record: IssueRecord<TDomain, TArea, TRefKey>): PublicIssueItem<TDomain, TArea, TRefKey> {
+  const { actorIds: _actorIds, recentEventKeys: _eventKeys, preFixRevisions: _preFix, ...rest } = record;
+  return {
+    ...rest,
+    samples: rest.samples.slice().reverse(),
+  };
+}
+
+function toSummaryEntry(record: IssueRecord): ReloopSummaryEntry {
+  return {
+    id: record.id,
+    kind: record.kind,
+    domain: record.domain,
+    area: record.area,
+    code: record.code,
+    title: record.title,
+    status: record.status,
+    severity: record.severity,
+    occurrenceCount: record.occurrenceCount,
+    affectedActorCount: record.affectedActorCount,
+    lastSeenAt: record.lastSeenAt,
+    ...(record.truncatedSampleCount > 0 ? { truncatedSampleCount: record.truncatedSampleCount } : {}),
+  };
+}
+
+function normalizeRecordMap(
+  input: Record<string, string | undefined> | undefined,
+  maxValLen = 120,
+): Record<string, string> | undefined {
+  if (!input || typeof input !== "object") return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(input)) {
+    const key = k.trim();
+    if (!key || !v) continue;
+    const val = clipString(v, maxValLen).value;
+    if (val) out[key] = val;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function normalizeActor(actor: IssueActor | undefined): IssueActor | undefined {
+  if (!actor) return undefined;
+  const id = clipString(actor.id, 120).value;
+  const label = clipString(actor.label, 120).value;
+  if (!id && !label) return undefined;
+  return {
+    ...(id ? { id } : {}),
+    ...(label ? { label } : {}),
+  };
+}
+
+function buildDefaultFingerprint(parts: {
+  domain: string;
+  area: string;
+  kind: IssueKind;
+  code: string;
+}): string {
+  return clipString(
+    `${parts.domain}:${parts.area.trim()}:${parts.kind}:${parts.code.trim()}`,
+    240,
+  ).value;
+}
+
+function buildMetaFingerprint(input: {
+  scope: string;
+  targetCode?: string;
+  action: string;
+  fieldKey?: string;
+}): string {
+  const target = (input.targetCode?.trim() || "general").replace(/[^a-zA-Z0-9._:-]/g, "_");
+  const field = (input.fieldKey?.trim() || "default").replace(/[^a-zA-Z0-9._:-]/g, "_");
+  return clipString(`meta:${input.scope}:${target}:${input.action}:${field}`, 240).value;
+}
+
+export function createReloop<
+  TDomain extends string = string,
+  TArea extends string = string,
+  TRefKey extends string = string,
+>(config: ReloopConfig<TDomain, TArea, TRefKey>) {
+  const store = config.store;
+  const retention = resolveRetentionPolicy(config.retention);
+  const limits: ReloopLimits = { ...DEFAULT_LIMITS, ...(config.limits ?? {}) };
+  const policy: ReloopPolicy = {
+    protectedKinds: [...(config.policy?.protectedKinds ?? [])],
+  };
+  const refsSchema = (config.refs ?? {}) as ReloopRefSchema<TRefKey>;
+  const domainKeys = Object.keys(config.taxonomy.domains) as TDomain[];
+  const areaKeys = Object.keys(config.taxonomy.areas) as TArea[];
+  const defaultDomain = config.defaultDomain ?? domainKeys[0];
+  const defaultMetaArea = config.defaultMetaArea ?? areaKeys[0];
+  const drilldownHints = { ...(config.drilldownHints ?? {}) };
+
+  async function resolveCurrentRevision(): Promise<string | null> {
+    if (!config.getRevision) return null;
+    try {
+      const value = await config.getRevision();
+      const trimmed = typeof value === "string" ? value.trim() : "";
+      return trimmed || null;
+    } catch {
+      return null;
+    }
+  }
+
+  function normalizeMeta(meta: MetaFeedbackDetails | undefined): MetaFeedbackDetails | undefined {
+    if (!meta) return undefined;
+    return {
+      scope: meta.scope,
+      action: meta.action,
+      ...(meta.targetCode?.trim() ? { targetCode: clipString(meta.targetCode, 160).value } : {}),
+      ...(meta.targetFingerprint?.trim()
+        ? { targetFingerprint: clipString(meta.targetFingerprint, 240).value }
+        : {}),
+      ...(meta.targetIssueId?.trim()
+        ? { targetIssueId: clipString(meta.targetIssueId, 120).value }
+        : {}),
+      ...(meta.fieldKey?.trim() ? { fieldKey: clipString(meta.fieldKey, 120).value } : {}),
+      ...(meta.suggestion?.trim() ? { suggestion: clipString(meta.suggestion, 1000).value } : {}),
+    };
+  }
+
+  async function reportStrict(
+    input: ReloopReportInput<TDomain, TArea, TRefKey>,
+  ): Promise<{ id: string; fingerprint: string; created: boolean; reopened: boolean }> {
+    const now = input.createdAt ?? new Date();
+    const nowIso = now.toISOString();
+    const area = (clipString(input.area || "general", 80).value || "general") as TArea;
+    const code = clipString(input.code || "unknown", 160).value;
+    const title = clipString(input.title, 160).value;
+    if (!title) {
+      throw new ReloopError("issue_title_required", 400);
+    }
+    const summary = clipString(input.summary || title, 1000).value;
+    const severity = input.severity ?? "medium";
+    const source: IssueSource =
+      input.source ?? (input.kind === "user_feedback" ? "user" : input.kind === "meta_feedback" ? "agent" : "runtime");
+    const fingerprint = clipString(
+      input.fingerprint?.trim() ||
+        buildDefaultFingerprint({ domain: input.domain, area, kind: input.kind, code }),
+      240,
+    ).value;
+    const eventKey = input.eventKey?.trim() ? clipString(input.eventKey, 200).value : "";
+    const actor = normalizeActor(input.actor);
+    const actorId = actor?.id ?? "";
+    const refs = normalizeRecordMap(input.refs);
+    const refLabels = normalizeRecordMap(input.refLabels);
+    const cleanedMeta = sanitizeMetadata(input.metadata, limits, config.redact);
+    const incomingRevision =
+      clipString(input.appRevision ?? (await resolveCurrentRevision()) ?? "", 80).value || undefined;
+    const meta = normalizeMeta(input.meta);
+
+    const sample: IssueSample = {
+      at: nowIso,
+      summary,
+      ...(actor ? { actor } : {}),
+      ...(refs ? { refs } : {}),
+      ...(refLabels ? { refLabels } : {}),
+      ...(incomingRevision ? { appRevision: incomingRevision } : {}),
+      ...(cleanedMeta.value ? { metadata: cleanedMeta.value } : {}),
+      ...(cleanedMeta.truncated ? { truncated: true } : {}),
+    };
+
+    const existing = await store.findByFingerprint(fingerprint);
+    if (!existing) {
+      const actorIds = actorId ? [actorId] : [];
+      const created = await store.create({
+        fingerprint,
+        kind: input.kind,
+        source,
+        domain: input.domain,
+        area,
+        code,
+        title,
+        summary,
+        severity,
+        status: "open",
+        resolutionNote: "",
+        preFixRevisions: [],
+        resolvedAt: null,
+        expiresAt: null,
+        occurrenceCount: 1,
+        actorIds,
+        affectedActorCount: actorIds.length,
+        truncatedSampleCount: cleanedMeta.truncated ? 1 : 0,
+        firstSeenAt: nowIso,
+        lastSeenAt: nowIso,
+        samples: [sample],
+        recentEventKeys: eventKey ? [eventKey] : [],
+        triageLog: [],
+        ...(meta ? { meta } : {}),
+      });
+      return { id: created.id, fingerprint, created: true, reopened: false };
+    }
+
+    if (eventKey && existing.recentEventKeys.includes(eventKey)) {
+      return { id: existing.id, fingerprint, created: false, reopened: false };
+    }
+
+    const shouldAddActor =
+      Boolean(actorId) &&
+      !existing.actorIds.includes(actorId) &&
+      existing.actorIds.length < limits.maxActors;
+
+    let nextStatus: IssueStatus | undefined;
+    let nextResolvedAt: string | null | undefined;
+    let nextExpiresAt: string | null | undefined;
+    let reopened = false;
+    let pushTriageEntry: TriageLogEntry | undefined;
+
+    if (existing.status === "resolved") {
+      // Revision-aware auto-reopen: pre-fix stragglers do NOT reopen a resolved issue.
+      const isPreFixStraggler =
+        Boolean(incomingRevision) &&
+        incomingRevision !== existing.resolvedRevision &&
+        existing.preFixRevisions.includes(incomingRevision!);
+
+      if (!isPreFixStraggler) {
+        reopened = true;
+        nextStatus = "open";
+        nextResolvedAt = null;
+        nextExpiresAt = null;
+        pushTriageEntry = {
+          at: nowIso,
+          actor: "system:reloop",
+          action: "reopen",
+          status: "open",
+          ...(incomingRevision ? { revision: incomingRevision } : {}),
+        };
+      }
+    } else if (existing.status === "ignored") {
+      // Rolling expiration window from lastSeenAt keeps actively firing muted issues muted.
+      nextExpiresAt = computeExpiresAt(
+        {
+          kind: existing.kind,
+          status: "ignored",
+          resolvedAt: existing.resolvedAt,
+          lastSeenAt: nowIso,
+        },
+        retention,
+        now,
+      );
+    }
+
+    await store.updateById(
+      existing.id,
+      {
+        title,
+        summary,
+        lastSeenAt: nowIso,
+        incOccurrence: 1,
+        ...(cleanedMeta.truncated ? { incTruncated: 1 } : {}),
+        ...(shouldAddActor ? { addActorId: actorId } : {}),
+        ...(nextStatus ? { status: nextStatus } : {}),
+        ...(nextResolvedAt !== undefined ? { resolvedAt: nextResolvedAt } : {}),
+        ...(nextExpiresAt !== undefined ? { expiresAt: nextExpiresAt } : {}),
+        pushSample: sample,
+        maxSamples: limits.maxSamples,
+        ...(eventKey ? { pushEventKey: eventKey, maxEventKeys: limits.maxEventKeys } : {}),
+        ...(pushTriageEntry ? { pushTriageEntry, maxTriageLog: limits.maxTriageLog } : {}),
+        ...(meta ? { meta } : {}),
+      },
+      eventKey ? { ifEventKeyAbsent: eventKey } : undefined,
+    );
+
+    return { id: existing.id, fingerprint, created: false, reopened };
+  }
+
+  async function report(input: ReloopReportInput<TDomain, TArea, TRefKey>): Promise<void> {
+    try {
+      await reportStrict(input);
+    } catch (error) {
+      if (config.onError) {
+        config.onError(error, { code: input.code, domain: input.domain, kind: input.kind });
+      }
+    }
+  }
+
+  async function reportMeta(
+    input: ReloopMetaInput<TDomain, TArea, TRefKey>,
+  ): Promise<{ id: string; fingerprint: string; created: boolean; reopened: boolean }> {
+    const scope = input.scope;
+    const action = input.action;
+    const fingerprint =
+      input.fingerprint?.trim() ||
+      buildMetaFingerprint({
+        scope,
+        targetCode: input.targetCode,
+        action,
+        fieldKey: input.fieldKey,
+      });
+    const domain = (input.domain ?? (scope === "sdk" ? (domainKeys.includes("platform" as TDomain) ? ("platform" as TDomain) : defaultDomain) : defaultDomain)) as TDomain;
+    const area = (input.area ?? defaultMetaArea) as TArea;
+    return reportStrict({
+      fingerprint,
+      eventKey: input.eventKey,
+      kind: "meta_feedback",
+      source: input.source ?? "agent",
+      domain,
+      area,
+      code: `meta.${scope}.${action}`,
+      title: input.title,
+      summary: input.summary,
+      severity: input.severity ?? "low",
+      actor: input.actor,
+      refs: input.refs,
+      metadata: input.metadata,
+      meta: {
+        scope,
+        action,
+        targetCode: input.targetCode,
+        targetFingerprint: input.targetFingerprint,
+        targetIssueId: input.targetIssueId,
+        fieldKey: input.fieldKey,
+        suggestion: input.suggestion,
+      },
+    });
+  }
+
+  async function list(
+    query?: ReloopListQuery<TDomain, TArea, TRefKey>,
+  ): Promise<ReloopListPayload<TDomain, TArea, TRefKey>> {
+    const pageSize = Math.max(1, Math.min(100, query?.pageSize ?? DEFAULT_PAGE_SIZE));
+    const requestedPage =
+      typeof query?.page === "number" && Number.isSafeInteger(query.page) && query.page > 0
+        ? query.page
+        : 1;
+    const sinceDate =
+      query?.since instanceof Date
+        ? query.since
+        : typeof query?.since === "string" && query.since.trim()
+          ? new Date(query.since)
+          : undefined;
+    const validSince =
+      sinceDate && !Number.isNaN(sinceDate.getTime()) ? sinceDate : undefined;
+
+    const baseFilter = {
+      ...(query?.kind ? { kind: query.kind } : {}),
+      ...(query?.domain && query.domain !== "all" ? { domain: query.domain } : {}),
+      ...(query?.area && query.area !== "all" ? { area: String(query.area).trim() } : {}),
+      ...(query?.code?.trim() ? { code: query.code.trim() } : {}),
+      ...(query?.codePrefix?.trim() ? { codePrefix: query.codePrefix.trim() } : {}),
+      ...(query?.fingerprint?.trim() ? { fingerprint: query.fingerprint.trim() } : {}),
+      status: query?.status ?? "unresolved",
+      ...(query?.source ? { source: query.source } : {}),
+      ...(query?.metaScope ? { metaScope: query.metaScope } : {}),
+      ...(query?.revision?.trim() ? { revision: query.revision.trim() } : {}),
+      ...(validSince ? { since: validSince } : {}),
+      ...(query?.q?.trim() ? { q: query.q.trim() } : {}),
+      ...(query?.refs ? { refs: normalizeRecordMap(query.refs) } : {}),
+      sort: query?.sort ?? "recent",
+    };
+
+    const [{ total }, tabCounts] = await Promise.all([
+      store.query({ ...baseFilter, page: 1, pageSize: 1 }),
+      store.countUnresolvedByKind(),
+    ]);
+
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const page = Math.min(requestedPage, totalPages);
+    const { items } = await store.query({ ...baseFilter, page, pageSize });
+
+    let unresolvedTotal = 0;
+    for (const k of RELOOP_KINDS) {
+      if (k !== "meta_feedback") unresolvedTotal += tabCounts[k] ?? 0;
+    }
+
+    return {
+      ok: true,
+      items: items.map((doc) => toPublicIssueItem(doc as IssueRecord<TDomain, TArea, TRefKey>)),
+      page,
+      pageSize,
+      total,
+      totalPages,
+      tabCounts,
+      unresolvedTotal,
+      metaUnresolvedTotal: tabCounts.meta_feedback ?? 0,
+    };
+  }
+
+  async function getById(id: string): Promise<PublicIssueItem<TDomain, TArea, TRefKey> | null> {
+    const doc = await store.findById(id);
+    return doc ? toPublicIssueItem(doc as IssueRecord<TDomain, TArea, TRefKey>) : null;
+  }
+
+  async function countUnresolved(): Promise<number> {
+    const counts = await store.countUnresolvedByKind();
+    let total = 0;
+    for (const k of RELOOP_KINDS) {
+      if (k !== "meta_feedback") total += counts[k] ?? 0;
+    }
+    return total;
+  }
+
+  async function update(
+    id: string,
+    patch: ReloopUpdateInput,
+    ctx: ReloopUpdateContext,
+  ): Promise<PublicIssueItem<TDomain, TArea, TRefKey> | null> {
+    const existing = await store.findById(id);
+    if (!existing) return null;
+
+    if (
+      ctx.actorType === "agent" &&
+      patch.status === "ignored" &&
+      policy.protectedKinds.includes(existing.kind)
+    ) {
+      throw new ReloopError(
+        "protected_kind_cannot_be_ignored",
+        403,
+        `Kind "${existing.kind}" cannot be ignored by an agent.`,
+      );
+    }
+
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const isClosed = patch.status === "resolved" || patch.status === "ignored";
+    const resolvedAt = isClosed ? nowIso : null;
+    const resolvedRevision = patch.resolvedRevision?.trim() || undefined;
+    const fixCommit = patch.fixCommit?.trim() || undefined;
+    const resolutionNote =
+      patch.resolutionNote !== undefined ? clipString(patch.resolutionNote, 500).value : undefined;
+
+    let preFixRevisions: string[] | undefined;
+    if (patch.status === "resolved") {
+      const seen = new Set<string>(existing.preFixRevisions);
+      for (const s of existing.samples) {
+        if (s.appRevision) seen.add(s.appRevision);
+      }
+      if (resolvedRevision) seen.delete(resolvedRevision);
+      preFixRevisions = [...seen].slice(-20);
+    }
+
+    const expiresAt = computeExpiresAt(
+      {
+        kind: existing.kind,
+        status: patch.status,
+        resolvedAt,
+        lastSeenAt: existing.lastSeenAt,
+      },
+      retention,
+      now,
+    );
+
+    const logEntry: TriageLogEntry = {
+      at: nowIso,
+      actor: clipString(ctx.actor, 120).value || ctx.actorType,
+      action: patch.status === existing.status ? "note" : "status_change",
+      status: patch.status,
+      ...(resolutionNote ? { note: resolutionNote } : {}),
+      ...(fixCommit ? { commit: fixCommit } : {}),
+      ...(resolvedRevision ? { revision: resolvedRevision } : {}),
+    };
+
+    const res = await store.updateById(id, {
+      status: patch.status,
+      resolvedAt,
+      expiresAt,
+      ...(resolutionNote !== undefined ? { resolutionNote } : {}),
+      ...(fixCommit ? { fixCommit } : {}),
+      ...(resolvedRevision ? { resolvedRevision } : {}),
+      ...(preFixRevisions ? { preFixRevisions } : {}),
+      pushTriageEntry: logEntry,
+      maxTriageLog: limits.maxTriageLog,
+    });
+    return res.record ? toPublicIssueItem(res.record as IssueRecord<TDomain, TArea, TRefKey>) : null;
+  }
+
+  async function summary(): Promise<ReloopSummaryPayload> {
+    const [currentRevision, byKind, metaUnresolved, byDomain, allDocs] = await Promise.all([
+      resolveCurrentRevision(),
+      store.countUnresolvedByKind(),
+      store.countUnresolvedMetaByScope(),
+      store.countUnresolvedByDomain(),
+      store.listAll(500),
+    ]);
+
+    let unresolvedTotal = 0;
+    for (const k of RELOOP_KINDS) {
+      if (k !== "meta_feedback") unresolvedTotal += byKind[k] ?? 0;
+    }
+
+    const businessUnresolved = allDocs.filter(
+      (d) => d.kind !== "meta_feedback" && (d.status === "open" || d.status === "triaged"),
+    );
+
+    const topRecent = businessUnresolved
+      .slice()
+      .sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt))
+      .slice(0, 5)
+      .map(toSummaryEntry);
+
+    const topFrequent = businessUnresolved
+      .slice()
+      .sort((a, b) => b.occurrenceCount - a.occurrenceCount || b.lastSeenAt.localeCompare(a.lastSeenAt))
+      .slice(0, 5)
+      .map(toSummaryEntry);
+
+    const nowMs = Date.now();
+    const staleCutoffMs = nowMs - retention.staleOpenDays * MS_PER_DAY;
+    const recentNoiseCutoffMs = nowMs - 7 * MS_PER_DAY;
+
+    const noisyIgnored = allDocs
+      .filter(
+        (d) =>
+          d.kind !== "meta_feedback" &&
+          d.status === "ignored" &&
+          new Date(d.lastSeenAt).getTime() >= recentNoiseCutoffMs &&
+          d.occurrenceCount >= 2,
+      )
+      .sort((a, b) => b.occurrenceCount - a.occurrenceCount)
+      .slice(0, 5)
+      .map(toSummaryEntry);
+
+    const frequentlyTruncated = allDocs
+      .filter((d) => d.truncatedSampleCount >= 2 && (d.status === "open" || d.status === "triaged"))
+      .sort((a, b) => b.truncatedSampleCount - a.truncatedSampleCount)
+      .slice(0, 5)
+      .map(toSummaryEntry);
+
+    const staleOpen = businessUnresolved
+      .filter((d) => new Date(d.lastSeenAt).getTime() <= staleCutoffMs)
+      .sort((a, b) => a.lastSeenAt.localeCompare(b.lastSeenAt))
+      .slice(0, 5)
+      .map(toSummaryEntry);
+
+    const seenDomains = new Set(allDocs.map((d) => d.domain));
+    const seenAreas = new Set(allDocs.map((d) => d.area));
+    const unusedDomains = domainKeys.filter((d) => !seenDomains.has(d));
+    const unusedAreas = areaKeys.filter((a) => !seenAreas.has(a));
+
+    return {
+      ok: true,
+      currentRevision,
+      unresolvedTotal,
+      metaUnresolved,
+      byKind,
+      byDomain,
+      topRecent,
+      topFrequent,
+      subtractionSignals: {
+        noisyIgnored,
+        frequentlyTruncated,
+        staleOpen,
+        unusedDomains,
+        unusedAreas,
+      },
+    };
+  }
+
+  async function getSchema(): Promise<ReloopSchemaPayload<TDomain, TArea, TRefKey>> {
+    return {
+      ok: true,
+      sdkVersion: RELOOP_SDK_VERSION,
+      currentRevision: await resolveCurrentRevision(),
+      kinds: RELOOP_KINDS,
+      statuses: RELOOP_STATUSES,
+      metaScopes: META_SCOPES,
+      metaActions: META_ACTIONS,
+      taxonomy: config.taxonomy,
+      refs: refsSchema,
+      policy,
+      retention,
+      drilldownHints,
+    };
+  }
+
+  async function prune(now?: Date): Promise<number> {
+    return store.pruneExpired(now ?? new Date());
+  }
+
+  return {
+    report,
+    reportStrict,
+    reportMeta,
+    list,
+    getById,
+    countUnresolved,
+    update,
+    summary,
+    getSchema,
+    prune,
+  };
+}
+
+export type ReloopInstance<
+  TDomain extends string = string,
+  TArea extends string = string,
+  TRefKey extends string = string,
+> = ReturnType<typeof createReloop<TDomain, TArea, TRefKey>>;
