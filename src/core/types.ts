@@ -22,6 +22,23 @@ export const RELOOP_STATUS_FILTERS = [
 ] as const;
 export type IssueStatusFilter = (typeof RELOOP_STATUS_FILTERS)[number];
 
+export const RELOOP_ASSIGNMENT_FILTERS = [
+  "all",
+  "unassigned",
+  "assigned",
+  "claimed",
+] as const;
+export type IssueAssignmentFilter = (typeof RELOOP_ASSIGNMENT_FILTERS)[number];
+
+export type IssueAssignee = {
+  id: string;
+  label: string;
+  ref?: string;
+  assignedAt: string;
+  assignedBy?: string;
+  claimedAt?: string;
+};
+
 export const RELOOP_SEVERITIES = ["low", "medium", "high"] as const;
 export type IssueSeverity = (typeof RELOOP_SEVERITIES)[number];
 
@@ -99,6 +116,7 @@ export type IssueRecord<
   summary: string;
   severity: IssueSeverity;
   status: IssueStatus;
+  assignee: IssueAssignee | null;
   resolutionNote: string;
   fixCommit?: string | null;
   resolvedRevision?: string | null;
@@ -209,7 +227,9 @@ export type ReloopMetaInput<
 };
 
 export type ReloopUpdateInput = {
-  status: IssueStatus;
+  status?: IssueStatus;
+  assignee?: { id: string; label: string; ref?: string } | null;
+  claim?: boolean;
   resolutionNote?: string;
   fixCommit?: string | null;
   resolvedRevision?: string | null;
@@ -232,6 +252,9 @@ export type ReloopListQuery<
   codePrefix?: string;
   fingerprint?: string;
   status?: IssueStatusFilter;
+  assignee?: string;
+  assigneeRef?: string;
+  assignment?: IssueAssignmentFilter;
   source?: IssueSource;
   metaScope?: MetaScope;
   revision?: string;
@@ -282,6 +305,12 @@ export type ReloopSummaryPayload = {
   metaUnresolved: Record<MetaScope, number>;
   byKind: Record<IssueKind, number>;
   byDomain: Record<string, number>;
+  assignmentCounts: {
+    unassignedOpen: number;
+    unassignedTriaged: number;
+    assignedPending: number;
+    claimedInProgress: number;
+  };
   topRecent: ReloopSummaryEntry[];
   topFrequent: ReloopSummaryEntry[];
   subtractionSignals: {
@@ -320,6 +349,9 @@ export type StoreQueryFilter = {
   codePrefix?: string;
   fingerprint?: string;
   status?: IssueStatusFilter;
+  assignee?: string;
+  assigneeRef?: string;
+  assignment?: IssueAssignmentFilter;
   source?: IssueSource;
   metaScope?: MetaScope;
   revision?: string;
@@ -335,6 +367,7 @@ export type StoreCreateInput = Omit<IssueRecord, "id">;
 
 export type StorePatchInput = {
   status?: IssueStatus;
+  assignee?: IssueAssignee | null;
   resolutionNote?: string;
   fixCommit?: string | null;
   resolvedRevision?: string | null;

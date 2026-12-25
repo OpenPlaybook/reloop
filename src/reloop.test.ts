@@ -136,6 +136,35 @@ test("reloop engine: dedup, truncation tracking, revision-aware reopen, rolling 
   assert.equal(afterNoise?.status, "ignored");
   assert.ok(new Date(afterNoise!.expiresAt!).getTime() > firstExpiry);
 
+  // Assignment lifecycle: assign promotes open -> triaged, claim sets claimedAt, reopen clears claimedAt, unassign clears owner
+  const assignIssue = await reloop.reportStrict({
+    kind: "runtime_bug",
+    domain: "billing",
+    area: "api",
+    code: "billing.api.assign_test",
+    title: "Assign test",
+  });
+  const assigned = await reloop.update(
+    assignIssue.id,
+    { assignee: { id: "agent:billing", label: "Billing Agent", ref: "conversation://conv-1" } },
+    { actor: "agent:triage", actorType: "agent" },
+  );
+  assert.equal(assigned?.status, "triaged");
+  assert.equal(assigned?.assignee?.label, "Billing Agent");
+  assert.equal(assigned?.assignee?.claimedAt, undefined);
+  assert.equal((await reloop.list({ assignment: "assigned", assigneeRef: "conversation://conv-1" })).total, 1);
+  assert.equal((await reloop.summary()).assignmentCounts.assignedPending, 1);
+
+  const claimed = await reloop.update(assignIssue.id, { claim: true }, { actor: "agent:billing", actorType: "agent" });
+  assert.ok(claimed?.assignee?.claimedAt);
+  assert.equal((await reloop.list({ assignment: "claimed" })).total, 1);
+  assert.equal((await reloop.summary()).assignmentCounts.claimedInProgress, 1);
+
+  const unassigned = await reloop.update(assignIssue.id, { assignee: null }, { actor: "admin", actorType: "admin" });
+  assert.equal(unassigned?.assignee, null);
+  assert.equal((await reloop.list({ assignment: "unassigned", kind: "runtime_bug" })).total, 1);
+  await reloop.update(assignIssue.id, { status: "resolved" }, { actor: "admin", actorType: "admin" });
+
   // Meta feedback (host & sdk) excluded from business unresolvedTotal
   await reloop.reportMeta({
     scope: "host",

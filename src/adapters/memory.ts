@@ -33,6 +33,11 @@ export function matchesMemoryFilter(doc: IssueRecord, filter: StoreQueryFilter):
   if (filter.fingerprint && doc.fingerprint !== filter.fingerprint) return false;
   if (filter.source && doc.source !== filter.source) return false;
   if (filter.metaScope && doc.meta?.scope !== filter.metaScope) return false;
+  if (filter.assignee && doc.assignee?.id !== filter.assignee) return false;
+  if (filter.assigneeRef && doc.assignee?.ref !== filter.assigneeRef) return false;
+  if (filter.assignment === "unassigned" && doc.assignee) return false;
+  if (filter.assignment === "assigned" && !doc.assignee) return false;
+  if (filter.assignment === "claimed" && !doc.assignee?.claimedAt) return false;
 
   if (filter.status === "unresolved") {
     if (doc.status !== "open" && doc.status !== "triaged") return false;
@@ -70,6 +75,7 @@ export function matchesMemoryFilter(doc: IssueRecord, filter: StoreQueryFilter):
 
 export function applyRecordPatch(doc: IssueRecord, patch: StorePatchInput): void {
   if (patch.status !== undefined) doc.status = patch.status;
+  if (patch.assignee !== undefined) doc.assignee = patch.assignee ? clone(patch.assignee) : null;
   if (patch.resolutionNote !== undefined) doc.resolutionNote = patch.resolutionNote;
   if (patch.fixCommit === null) delete doc.fixCommit;
   else if (patch.fixCommit !== undefined) doc.fixCommit = patch.fixCommit;

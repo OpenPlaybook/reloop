@@ -2,6 +2,7 @@ import type { ReloopInstance } from "../core/engine.js";
 import {
   META_ACTIONS,
   META_SCOPES,
+  RELOOP_ASSIGNMENT_FILTERS,
   RELOOP_KINDS,
   RELOOP_SEVERITIES,
   RELOOP_SORTS,
@@ -9,6 +10,7 @@ import {
   RELOOP_STATUSES,
   RELOOP_STATUS_FILTERS,
   ReloopError,
+  type IssueAssignmentFilter,
   type IssueKind,
   type IssueSeverity,
   type IssueSort,
@@ -142,6 +144,9 @@ export function createReloopHttpHandler<
           codePrefix: sp.get("codePrefix")?.trim() || undefined,
           fingerprint: sp.get("fingerprint")?.trim() || undefined,
           status: asEnum<IssueStatusFilter>(sp.get("status"), RELOOP_STATUS_FILTERS) ?? "unresolved",
+          assignee: sp.get("assignee")?.trim() || undefined,
+          assigneeRef: sp.get("assigneeRef")?.trim() || undefined,
+          assignment: asEnum<IssueAssignmentFilter>(sp.get("assignment"), RELOOP_ASSIGNMENT_FILTERS),
           source: asEnum<IssueSource>(sp.get("source"), RELOOP_SOURCES),
           metaScope: asEnum<MetaScope>(sp.get("metaScope") ?? sp.get("scope"), META_SCOPES),
           revision: sp.get("revision")?.trim() || undefined,
@@ -301,17 +306,42 @@ export function createReloopHttpHandler<
           } catch {
             return json({ ok: false, error: "invalid_json" }, 400);
           }
-          const status = asEnum<IssueStatus>(
-            typeof body.status === "string" ? body.status : null,
-            RELOOP_STATUSES,
-          );
-          if (!status) {
+          const rawStatus = typeof body.status === "string" ? body.status : null;
+          const status = rawStatus ? asEnum<IssueStatus>(rawStatus, RELOOP_STATUSES) : undefined;
+          if (rawStatus && !status) {
             return json({ ok: false, error: "invalid_status" }, 400);
           }
+
+          let assignee: { id: string; label: string; ref?: string } | null | undefined;
+          if (body.assignee === null) {
+            assignee = null;
+          } else if (body.assignee !== undefined) {
+            if (typeof body.assignee !== "object" || Array.isArray(body.assignee)) {
+              return json({ ok: false, error: "invalid_assignee" }, 400);
+            }
+            const a = body.assignee as Record<string, unknown>;
+            const aId = typeof a.id === "string" ? a.id.trim() : "";
+            const aLabel = typeof a.label === "string" ? a.label.trim() : aId;
+            if (!aId) {
+              return json({ ok: false, error: "invalid_assignee" }, 400);
+            }
+            assignee = {
+              id: aId,
+              label: aLabel,
+              ...(typeof a.ref === "string" && a.ref.trim() ? { ref: a.ref.trim() } : {}),
+            };
+          }
+          const claim = body.claim === true;
+          if (!status && assignee === undefined && !claim) {
+            return json({ ok: false, error: "invalid_status" }, 400);
+          }
+
           const updated = await options.reloop.update(
             id,
             {
-              status,
+              ...(status ? { status } : {}),
+              ...(assignee !== undefined ? { assignee } : {}),
+              ...(claim ? { claim: true } : {}),
               resolutionNote:
                 typeof body.resolutionNote === "string" ? body.resolutionNote : undefined,
               fixCommit: typeof body.fixCommit === "string" ? body.fixCommit : undefined,
@@ -327,7 +357,9 @@ export function createReloopHttpHandler<
             targetId: id,
             request,
             metadata: {
-              status,
+              status: updated.status,
+              ...(assignee !== undefined ? { assignee: assignee?.id ?? null } : {}),
+              ...(claim ? { claim: true } : {}),
               fixCommit: body.fixCommit,
               resolvedRevision: body.resolvedRevision,
             },

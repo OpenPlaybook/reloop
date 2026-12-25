@@ -1,5 +1,6 @@
 import {
   RELOOP_KINDS,
+  type IssueAssignee,
   type IssueKind,
   type IssueRecord,
   type IssueSample,
@@ -120,6 +121,24 @@ function fromTriageDoc(raw: Record<string, unknown>): TriageLogEntry {
   };
 }
 
+function fromAssigneeDoc(raw: unknown): IssueAssignee | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const id = typeof obj.id === "string" ? obj.id.trim() : "";
+  if (!id) return null;
+  const label = typeof obj.label === "string" && obj.label.trim() ? obj.label.trim() : id;
+  return {
+    id,
+    label,
+    ...(typeof obj.ref === "string" && obj.ref.trim() ? { ref: obj.ref.trim() } : {}),
+    assignedAt: toIso(obj.assignedAt, new Date(0).toISOString()),
+    ...(typeof obj.assignedBy === "string" && obj.assignedBy.trim()
+      ? { assignedBy: obj.assignedBy.trim() }
+      : {}),
+    ...(obj.claimedAt ? { claimedAt: toIso(obj.claimedAt, new Date(0).toISOString()) } : {}),
+  };
+}
+
 function fromMongoDoc(doc: Record<string, unknown>): IssueRecord {
   const nowIso = new Date(0).toISOString();
   const kind = (doc.kind as IssueKind) ?? "runtime_bug";
@@ -148,6 +167,7 @@ function fromMongoDoc(doc: Record<string, unknown>): IssueRecord {
     summary: String(doc.summary ?? ""),
     severity: (doc.severity as IssueRecord["severity"]) ?? "medium",
     status: (doc.status as IssueStatus) ?? "open",
+    assignee: fromAssigneeDoc(doc.assignee),
     resolutionNote: String(doc.resolutionNote ?? ""),
     ...(typeof doc.fixCommit === "string" && doc.fixCommit ? { fixCommit: doc.fixCommit } : {}),
     ...(typeof doc.resolvedRevision === "string" && doc.resolvedRevision
@@ -213,6 +233,17 @@ function buildMongoQuery(filter: StoreQueryFilter): Record<string, unknown> {
   if (filter.fingerprint) query.fingerprint = filter.fingerprint;
   if (filter.source) query.source = filter.source;
   if (filter.metaScope) query["meta.scope"] = filter.metaScope;
+  if (filter.assignee) query["assignee.id"] = filter.assignee;
+  if (filter.assigneeRef) query["assignee.ref"] = filter.assigneeRef;
+  if (filter.assignment === "assigned") {
+    query["assignee.id"] = filter.assignee ?? { $exists: true, $ne: null };
+  } else if (filter.assignment === "claimed") {
+    query["assignee.claimedAt"] = { $exists: true, $ne: null };
+  } else if (filter.assignment === "unassigned") {
+    const clause = { $or: [{ assignee: null }, { assignee: { $exists: false } }] };
+    if (query.$and) (query.$and as unknown[]).push(clause);
+    else query.$and = [clause];
+  }
 
   if (filter.status === "unresolved") {
     query.status = { $in: ["open", "triaged"] };
@@ -279,6 +310,10 @@ export function createMongoStore(options: MongoStoreOptions): IssueStore {
             { name: "meta_scope_1_status_1_lastSeenAt_-1" },
           ),
           collection.createIndex(
+            { "assignee.id": 1, status: 1, lastSeenAt: -1 },
+            { name: "assignee_id_1_status_1_lastSeenAt_-1" },
+          ),
+          collection.createIndex(
             { expiresAt: 1 },
             { expireAfterSeconds: 0, name: "expiresAt_ttl" },
           ),
@@ -324,6 +359,7 @@ export function createMongoStore(options: MongoStoreOptions): IssueStore {
         summary: input.summary,
         severity: input.severity,
         status: input.status,
+        assignee: input.assignee ?? null,
         resolutionNote: input.resolutionNote,
         ...(input.fixCommit ? { fixCommit: input.fixCommit } : {}),
         ...(input.resolvedRevision ? { resolvedRevision: input.resolvedRevision } : {}),
@@ -355,6 +391,7 @@ export function createMongoStore(options: MongoStoreOptions): IssueStore {
       const pushPatch: Record<string, unknown> = {};
 
       if (patch.status !== undefined) setPatch.status = patch.status;
+      if (patch.assignee !== undefined) setPatch.assignee = patch.assignee ?? null;
       if (patch.resolutionNote !== undefined) setPatch.resolutionNote = patch.resolutionNote;
       if (patch.fixCommit === null) unsetPatch.fixCommit = 1;
       else if (patch.fixCommit !== undefined) setPatch.fixCommit = patch.fixCommit;

@@ -7,6 +7,7 @@ import {
   RELOOP_STATUSES,
   ReloopError,
   type IssueActor,
+  type IssueAssignee,
   type IssueKind,
   type IssueRecord,
   type IssueSample,
@@ -227,6 +228,7 @@ export function createReloop<
         summary,
         severity,
         status: "open",
+        assignee: null,
         resolutionNote: "",
         preFixRevisions: [],
         resolvedAt: null,
@@ -255,6 +257,7 @@ export function createReloop<
       existing.actorIds.length < limits.maxActors;
 
     let nextStatus: IssueStatus | undefined;
+    let nextAssignee: IssueAssignee | null | undefined;
     let nextResolvedAt: string | null | undefined;
     let nextExpiresAt: string | null | undefined;
     let clearResolutionFields = false;
@@ -277,6 +280,11 @@ export function createReloop<
         nextStatus = "open";
         nextResolvedAt = null;
         nextExpiresAt = null;
+        // Keep owner intact on reopen, but clear claimedAt so it signals re-triage is needed.
+        if (existing.assignee?.claimedAt) {
+          const { claimedAt: _cleared, ...restAssignee } = existing.assignee;
+          nextAssignee = restAssignee;
+        }
         pushTriageEntry = {
           at: nowIso,
           actor: "system:reloop",
@@ -309,6 +317,7 @@ export function createReloop<
         ...(cleanedMeta.truncated ? { incTruncated: 1 } : {}),
         ...(shouldAddActor ? { addActorId: actorId } : {}),
         ...(nextStatus ? { status: nextStatus } : {}),
+        ...(nextAssignee !== undefined ? { assignee: nextAssignee } : {}),
         ...(nextResolvedAt !== undefined ? { resolvedAt: nextResolvedAt } : {}),
         ...(nextExpiresAt !== undefined ? { expiresAt: nextExpiresAt } : {}),
         ...(clearResolutionFields ? { fixCommit: null, resolvedRevision: null } : {}),
@@ -400,6 +409,9 @@ export function createReloop<
       ...(query?.codePrefix?.trim() ? { codePrefix: query.codePrefix.trim() } : {}),
       ...(query?.fingerprint?.trim() ? { fingerprint: query.fingerprint.trim() } : {}),
       status: query?.status ?? "unresolved",
+      ...(query?.assignee?.trim() ? { assignee: query.assignee.trim() } : {}),
+      ...(query?.assigneeRef?.trim() ? { assigneeRef: query.assigneeRef.trim() } : {}),
+      ...(query?.assignment && query.assignment !== "all" ? { assignment: query.assignment } : {}),
       ...(query?.source ? { source: query.source } : {}),
       ...(query?.metaScope ? { metaScope: query.metaScope } : {}),
       ...(query?.revision?.trim() ? { revision: query.revision.trim() } : {}),
@@ -458,9 +470,15 @@ export function createReloop<
     const existing = await store.findById(id);
     if (!existing) return null;
 
+    const hasAssigneeChange = patch.assignee !== undefined;
+    const hasClaim = patch.claim === true;
+    const nextStatus: IssueStatus =
+      patch.status ??
+      ((patch.assignee || hasClaim) && existing.status === "open" ? "triaged" : existing.status);
+
     if (
       ctx.actorType === "agent" &&
-      patch.status === "ignored" &&
+      nextStatus === "ignored" &&
       policy.protectedKinds.includes(existing.kind)
     ) {
       throw new ReloopError(
@@ -472,15 +490,55 @@ export function createReloop<
 
     const now = new Date();
     const nowIso = now.toISOString();
-    const isClosed = patch.status === "resolved" || patch.status === "ignored";
+    const isClosed = nextStatus === "resolved" || nextStatus === "ignored";
     const resolvedAt = isClosed ? nowIso : null;
     const resolvedRevision = patch.resolvedRevision?.trim() || undefined;
     const fixCommit = patch.fixCommit?.trim() || undefined;
     const resolutionNote =
       patch.resolutionNote !== undefined ? clipString(patch.resolutionNote, 500).value : undefined;
 
+    let nextAssignee: IssueAssignee | null | undefined;
+    let actionName = nextStatus === existing.status ? "note" : "status_change";
+
+    if (patch.assignee === null) {
+      nextAssignee = null;
+      actionName = "unassign";
+    } else if (patch.assignee && typeof patch.assignee === "object") {
+      const aId = clipString(patch.assignee.id, 120).value;
+      const aLabel = clipString(patch.assignee.label, 120).value || aId;
+      const aRef = clipString(patch.assignee.ref ?? "", 240).value;
+      if (!aId) {
+        throw new ReloopError("invalid_assignee_id", 400);
+      }
+      const keepClaimed =
+        !hasClaim && existing.assignee?.id === aId ? existing.assignee.claimedAt : undefined;
+      nextAssignee = {
+        id: aId,
+        label: aLabel,
+        ...(aRef ? { ref: aRef } : {}),
+        assignedAt: nowIso,
+        assignedBy: clipString(ctx.actor, 120).value || ctx.actorType,
+        ...(hasClaim ? { claimedAt: nowIso } : keepClaimed ? { claimedAt: keepClaimed } : {}),
+      };
+      actionName = hasClaim ? "claim" : "assign";
+    } else if (hasClaim) {
+      if (existing.assignee) {
+        nextAssignee = { ...existing.assignee, claimedAt: nowIso };
+      } else {
+        const actorId = clipString(ctx.actor, 120).value || ctx.actorType;
+        nextAssignee = {
+          id: actorId,
+          label: actorId,
+          assignedAt: nowIso,
+          assignedBy: actorId,
+          claimedAt: nowIso,
+        };
+      }
+      actionName = "claim";
+    }
+
     let preFixRevisions: string[] | undefined;
-    if (patch.status === "resolved" && resolvedRevision) {
+    if (nextStatus === "resolved" && resolvedRevision) {
       // Only suppress pre-fix stragglers when a concrete resolvedRevision is declared;
       // resolving from the UI without a target revision must still reopen on recurrence.
       const seen = new Set<string>(existing.preFixRevisions);
@@ -489,14 +547,14 @@ export function createReloop<
       }
       seen.delete(resolvedRevision);
       preFixRevisions = [...seen].slice(-20);
-    } else if (patch.status === "resolved") {
+    } else if (nextStatus === "resolved") {
       preFixRevisions = [];
     }
 
     const expiresAt = computeExpiresAt(
       {
         kind: existing.kind,
-        status: patch.status,
+        status: nextStatus,
         resolvedAt,
         lastSeenAt: existing.lastSeenAt,
       },
@@ -504,18 +562,29 @@ export function createReloop<
       now,
     );
 
+    const logNote =
+      resolutionNote ||
+      (actionName === "assign" && nextAssignee
+        ? `Assigned to ${nextAssignee.label}`
+        : actionName === "claim" && nextAssignee
+          ? `Claimed by ${nextAssignee.label}`
+          : actionName === "unassign"
+            ? "Unassigned"
+            : undefined);
+
     const logEntry: TriageLogEntry = {
       at: nowIso,
       actor: clipString(ctx.actor, 120).value || ctx.actorType,
-      action: patch.status === existing.status ? "note" : "status_change",
-      status: patch.status,
-      ...(resolutionNote ? { note: resolutionNote } : {}),
+      action: actionName,
+      status: nextStatus,
+      ...(logNote ? { note: logNote } : {}),
       ...(fixCommit ? { commit: fixCommit } : {}),
       ...(resolvedRevision ? { revision: resolvedRevision } : {}),
     };
 
     const res = await store.updateById(id, {
-      status: patch.status,
+      status: nextStatus,
+      ...(hasAssigneeChange || hasClaim ? { assignee: nextAssignee ?? null } : {}),
       resolvedAt,
       expiresAt,
       ...(resolutionNote !== undefined ? { resolutionNote } : {}),
@@ -545,6 +614,18 @@ export function createReloop<
     const businessUnresolved = allDocs.filter(
       (d) => d.kind !== "meta_feedback" && (d.status === "open" || d.status === "triaged"),
     );
+    const assignmentCounts = {
+      unassignedOpen: 0,
+      unassignedTriaged: 0,
+      assignedPending: 0,
+      claimedInProgress: 0,
+    };
+    for (const d of businessUnresolved) {
+      if (d.assignee?.claimedAt) assignmentCounts.claimedInProgress += 1;
+      else if (d.assignee) assignmentCounts.assignedPending += 1;
+      else if (d.status === "triaged") assignmentCounts.unassignedTriaged += 1;
+      else assignmentCounts.unassignedOpen += 1;
+    }
 
     const topRecent = businessUnresolved
       .slice()
@@ -598,6 +679,7 @@ export function createReloop<
       metaUnresolved,
       byKind,
       byDomain,
+      assignmentCounts,
       topRecent,
       topFrequent,
       subtractionSignals: {

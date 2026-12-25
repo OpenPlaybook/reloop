@@ -63,7 +63,25 @@ After finishing an investigation, check objectively whether the telemetry or fra
   ```
 - **Do not spam**: deterministic fingerprints aggregate duplicates automatically, so repeated pain naturally climbs to the top by `occurrenceCount`. Never include secrets, tokens, or PII in summaries or metadata.
 
-## 4. Cross-Project SDK Evolution Sweep
+## 4. Multi-Agent Triage, Assignment & Claiming
+
+Keep core statuses minimal (`open`, `triaged`, `resolved`, `ignored`) and route work across parallel agent conversations using `assignee`:
+
+- **Triage agent**: check `reloop list --unassigned`, inspect root causes, then route owned issues without modifying another agent's code:
+  ```bash
+  reloop assign <id> --to agent:<owner> --label "<Human-readable agent name>" \
+    --ref "conversation://<conv-id>" --note "<concise root-cause handoff>"
+  ```
+  Leave unowned items `triaged` with no assignee (`--status triaged --note "..."`) for human dispatch.
+- **Owner agent**: find your queue and claim when starting work:
+  ```bash
+  reloop list --assignee agent:<owner> --status unresolved
+  reloop list --assignee-ref "conversation://$ANTIGRAVITY_CONVERSATION_ID"
+  reloop claim <id> --note "Investigating"
+  ```
+  After fixing and deploying, close with `reloop update <id> --status resolved --commit <sha> --revision <deployed-sha>`.
+
+## 5. Cross-Project SDK Evolution Sweep
 
 When working in the `reloop` repository or reviewing system-wide ergonomics:
 

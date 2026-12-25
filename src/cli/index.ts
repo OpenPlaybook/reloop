@@ -13,7 +13,7 @@ type ParsedArgs = {
   booleans: Set<string>;
 };
 
-const BOOLEAN_FLAGS = new Set(["all", "pretty", "help", "h"]);
+const BOOLEAN_FLAGS = new Set(["all", "pretty", "help", "h", "unassigned", "assigned", "claimed", "clear"]);
 
 function parseArgs(argv: string[]): ParsedArgs {
   const command = argv[0] ?? "help";
@@ -143,9 +143,14 @@ Usage:
   reloop summary [--project <name> | --all] [--pretty]
   reloop list [--project <name> | --all] [--kind <k>] [--domain <d>] [--area <a>]
               [--code <c>] [--code-prefix <p>] [--status <unresolved|open|triaged|resolved|ignored|all>]
+              [--assignee <id>] [--assignee-ref <ref>] [--unassigned | --assigned | --claimed]
               [--scope <host|sdk>] [--ref key=val ...] [--revision <sha>] [--since <7d|24h|ISO>]
               [--q <text>] [--sort <recent|count>] [--page N] [--limit N] [--pretty]
   reloop show <id> [--project <name>] [--pretty]
+  reloop assign <id> (--to <id> --label <name> [--ref <uri>] | --clear) [--status <s>]
+                [--note <text>] [--project <name>] [--pretty]
+  reloop claim <id> [--to <id>] [--label <name>] [--ref <uri>] [--note <text>]
+               [--project <name>] [--pretty]
   reloop update <id> --status <open|triaged|resolved|ignored> [--note <text>]
                 [--commit <sha>] [--revision <sha>] [--project <name>] [--pretty]
   reloop meta --scope <host|sdk> --action <action> --title <t> --summary <s>
@@ -220,6 +225,8 @@ export async function main(argv: string[]): Promise<number> {
       ["code-prefix", "codePrefix"],
       ["fingerprint", "fingerprint"],
       ["status", "status"],
+      ["assignee", "assignee"],
+      ["assignee-ref", "assigneeRef"],
       ["source", "source"],
       ["revision", "revision"],
       ["q", "q"],
@@ -230,6 +237,9 @@ export async function main(argv: string[]): Promise<number> {
       const val = getFlag(parsed, flag);
       if (val) qs.set(param, val);
     }
+    if (parsed.booleans.has("unassigned")) qs.set("assignment", "unassigned");
+    else if (parsed.booleans.has("claimed")) qs.set("assignment", "claimed");
+    else if (parsed.booleans.has("assigned")) qs.set("assignment", "assigned");
     const since = parseSince(getFlag(parsed, "since"));
     if (since) qs.set("since", since);
     for (const refPair of getAllFlags(parsed, "ref")) {
@@ -278,6 +288,44 @@ export async function main(argv: string[]): Promise<number> {
       throw new Error("Usage: reloop show <id>");
     }
     const res = await callProject(targets[0]!, "GET", `/issues/${encodeURIComponent(id)}`);
+    writeOut(res.data, pretty);
+    return res.status >= 200 && res.status < 300 ? 0 : 1;
+  }
+
+  if (parsed.command === "assign") {
+    const id = parsed.positionals[0];
+    const clear = parsed.booleans.has("clear");
+    const to = getFlag(parsed, "to");
+    const label = getFlag(parsed, "label");
+    const ref = getFlag(parsed, "ref");
+    if (!id || (!clear && !to)) {
+      throw new Error("Usage: reloop assign <id> (--to <id> --label <name> [--ref <uri>] | --clear) [--note <text>]");
+    }
+    const body: Record<string, unknown> = clear
+      ? { assignee: null }
+      : { assignee: { id: to, label: label || to, ...(ref ? { ref } : {}) } };
+    const status = getFlag(parsed, "status");
+    const note = getFlag(parsed, "note");
+    if (status) body.status = status;
+    if (note !== undefined) body.resolutionNote = note;
+    const res = await callProject(targets[0]!, "PATCH", `/issues/${encodeURIComponent(id)}`, body);
+    writeOut(res.data, pretty);
+    return res.status >= 200 && res.status < 300 ? 0 : 1;
+  }
+
+  if (parsed.command === "claim") {
+    const id = parsed.positionals[0];
+    if (!id) {
+      throw new Error("Usage: reloop claim <id> [--to <id>] [--label <name>] [--ref <uri>] [--note <text>]");
+    }
+    const to = getFlag(parsed, "to");
+    const label = getFlag(parsed, "label");
+    const ref = getFlag(parsed, "ref");
+    const note = getFlag(parsed, "note");
+    const body: Record<string, unknown> = { claim: true };
+    if (to) body.assignee = { id: to, label: label || to, ...(ref ? { ref } : {}) };
+    if (note !== undefined) body.resolutionNote = note;
+    const res = await callProject(targets[0]!, "PATCH", `/issues/${encodeURIComponent(id)}`, body);
     writeOut(res.data, pretty);
     return res.status >= 200 && res.status < 300 ? 0 : 1;
   }
