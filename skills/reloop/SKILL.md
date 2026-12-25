@@ -11,12 +11,13 @@ description: Query live production issues, triage/assign/claim across agent conv
 2. **Loop 2 (Host telemetry meta-feedback)**: `meta_feedback` with `--scope host`
 3. **Loop 3 (SDK evolution meta-feedback)**: `meta_feedback` with `--scope sdk` (stored in each host's online DB; swept with `--all`)
 
-## 1. Standard 4-Step Agent SOP
+## 1. Standard 5-Step Agent SOP
 
 1. **Check before acting**: Inspect `reloop show <id>` + recent commits to rule out noise (user preconditions / 4xx) or already-fixed issues.
 2. **Claim ownership**: Run `reloop set <id> --claim --note "Investigating"` so sibling agents and the admin UI see `处理中`.
 3. **Fix with trailer**: Include `Reloop-Fixes: <id>` in your commit message footer. On `main` push, `reloop sync --push` marks `triaged + fixCommit` (`已修待上线`); after production deploy, `reloop sync --deploy` marks `resolved + resolvedRevision`.
-4. **Meta-reflect**: If telemetry was missing, truncated, or noisy — or the SDK got in your way — submit a concise `reloop meta` note without secrets or PII.
+4. **Unblock live affected objects**: Fixing code only prevents future failures. After deploy, if `samples[].refs` point to live stuck objects (e.g. `opusId`), inspect their live state: never overwrite subsequent user edits; if still stuck and safely recoverable via an idempotent zero-overwrite path, recover and verify before closing; otherwise pause and hand the admin a ready-to-confirm recovery plan.
+5. **Meta-reflect**: If telemetry was missing, truncated, or noisy — or the SDK got in your way — submit a concise `reloop meta` note without secrets or PII.
 
 ## 2. Inspect & Filter
 
