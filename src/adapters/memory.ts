@@ -68,6 +68,44 @@ export function matchesMemoryFilter(doc: IssueRecord, filter: StoreQueryFilter):
   return true;
 }
 
+export function applyRecordPatch(doc: IssueRecord, patch: StorePatchInput): void {
+  if (patch.status !== undefined) doc.status = patch.status;
+  if (patch.resolutionNote !== undefined) doc.resolutionNote = patch.resolutionNote;
+  if (patch.fixCommit === null) delete doc.fixCommit;
+  else if (patch.fixCommit !== undefined) doc.fixCommit = patch.fixCommit;
+  if (patch.resolvedRevision === null) delete doc.resolvedRevision;
+  else if (patch.resolvedRevision !== undefined) doc.resolvedRevision = patch.resolvedRevision;
+  if (patch.preFixRevisions !== undefined) doc.preFixRevisions = [...patch.preFixRevisions];
+  if (patch.resolvedAt !== undefined) doc.resolvedAt = patch.resolvedAt;
+  if (patch.expiresAt !== undefined) doc.expiresAt = patch.expiresAt;
+  if (patch.title !== undefined) doc.title = patch.title;
+  if (patch.summary !== undefined) doc.summary = patch.summary;
+  if (patch.lastSeenAt !== undefined) doc.lastSeenAt = patch.lastSeenAt;
+  if (patch.incOccurrence) doc.occurrenceCount += patch.incOccurrence;
+  if (patch.incTruncated) doc.truncatedSampleCount += patch.incTruncated;
+  if (patch.meta !== undefined) doc.meta = clone(patch.meta);
+
+  if (patch.addActorId && !doc.actorIds.includes(patch.addActorId)) {
+    doc.actorIds.push(patch.addActorId);
+    doc.affectedActorCount += 1;
+  }
+  if (patch.pushSample) {
+    doc.samples.push(clone(patch.pushSample));
+    const max = patch.maxSamples ?? 10;
+    if (doc.samples.length > max) doc.samples = doc.samples.slice(-max);
+  }
+  if (patch.pushEventKey) {
+    doc.recentEventKeys.push(patch.pushEventKey);
+    const max = patch.maxEventKeys ?? 200;
+    if (doc.recentEventKeys.length > max) doc.recentEventKeys = doc.recentEventKeys.slice(-max);
+  }
+  if (patch.pushTriageEntry) {
+    doc.triageLog.push(clone(patch.pushTriageEntry));
+    const max = patch.maxTriageLog ?? 20;
+    if (doc.triageLog.length > max) doc.triageLog = doc.triageLog.slice(-max);
+  }
+}
+
 export function createMemoryStore(): IssueStore {
   const docs = new Map<string, IssueRecord>();
   const byFingerprint = new Map<string, string>();
@@ -103,51 +141,7 @@ export function createMemoryStore(): IssueStore {
         return { matched: false, record: clone(doc) };
       }
 
-      if (patch.status !== undefined) doc.status = patch.status;
-      if (patch.resolutionNote !== undefined) doc.resolutionNote = patch.resolutionNote;
-      if (patch.fixCommit === null) delete doc.fixCommit;
-      else if (patch.fixCommit !== undefined) doc.fixCommit = patch.fixCommit;
-      if (patch.resolvedRevision === null) delete doc.resolvedRevision;
-      else if (patch.resolvedRevision !== undefined) doc.resolvedRevision = patch.resolvedRevision;
-      if (patch.preFixRevisions !== undefined) doc.preFixRevisions = [...patch.preFixRevisions];
-      if (patch.resolvedAt !== undefined) doc.resolvedAt = patch.resolvedAt;
-      if (patch.expiresAt !== undefined) doc.expiresAt = patch.expiresAt;
-      if (patch.title !== undefined) doc.title = patch.title;
-      if (patch.summary !== undefined) doc.summary = patch.summary;
-      if (patch.lastSeenAt !== undefined) doc.lastSeenAt = patch.lastSeenAt;
-      if (patch.incOccurrence) doc.occurrenceCount += patch.incOccurrence;
-      if (patch.incTruncated) doc.truncatedSampleCount += patch.incTruncated;
-      if (patch.meta !== undefined) doc.meta = clone(patch.meta);
-
-      if (patch.addActorId && !doc.actorIds.includes(patch.addActorId)) {
-        doc.actorIds.push(patch.addActorId);
-        doc.affectedActorCount += 1;
-      }
-
-      if (patch.pushSample) {
-        doc.samples.push(clone(patch.pushSample));
-        const max = patch.maxSamples ?? 10;
-        if (doc.samples.length > max) {
-          doc.samples = doc.samples.slice(-max);
-        }
-      }
-
-      if (patch.pushEventKey) {
-        doc.recentEventKeys.push(patch.pushEventKey);
-        const max = patch.maxEventKeys ?? 200;
-        if (doc.recentEventKeys.length > max) {
-          doc.recentEventKeys = doc.recentEventKeys.slice(-max);
-        }
-      }
-
-      if (patch.pushTriageEntry) {
-        doc.triageLog.push(clone(patch.pushTriageEntry));
-        const max = patch.maxTriageLog ?? 20;
-        if (doc.triageLog.length > max) {
-          doc.triageLog = doc.triageLog.slice(-max);
-        }
-      }
-
+      applyRecordPatch(doc, patch);
       return { matched: true, record: clone(doc) };
     },
 

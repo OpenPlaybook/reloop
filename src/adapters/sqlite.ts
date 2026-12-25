@@ -10,7 +10,7 @@ import {
   type StorePatchInput,
   type StoreQueryFilter,
 } from "../core/types.js";
-import { matchesMemoryFilter } from "./memory.js";
+import { applyRecordPatch, matchesMemoryFilter } from "./memory.js";
 
 const PRUNE_INTERVAL_MS = 3_600_000;
 
@@ -126,41 +126,7 @@ export function createSqliteStore(options: SqliteStoreOptions): IssueStore & { c
         return { matched: false, record: doc };
       }
 
-      if (patch.status !== undefined) doc.status = patch.status;
-      if (patch.resolutionNote !== undefined) doc.resolutionNote = patch.resolutionNote;
-      if (patch.fixCommit === null) delete doc.fixCommit;
-      else if (patch.fixCommit !== undefined) doc.fixCommit = patch.fixCommit;
-      if (patch.resolvedRevision === null) delete doc.resolvedRevision;
-      else if (patch.resolvedRevision !== undefined) doc.resolvedRevision = patch.resolvedRevision;
-      if (patch.preFixRevisions !== undefined) doc.preFixRevisions = [...patch.preFixRevisions];
-      if (patch.resolvedAt !== undefined) doc.resolvedAt = patch.resolvedAt;
-      if (patch.expiresAt !== undefined) doc.expiresAt = patch.expiresAt;
-      if (patch.title !== undefined) doc.title = patch.title;
-      if (patch.summary !== undefined) doc.summary = patch.summary;
-      if (patch.lastSeenAt !== undefined) doc.lastSeenAt = patch.lastSeenAt;
-      if (patch.incOccurrence) doc.occurrenceCount += patch.incOccurrence;
-      if (patch.incTruncated) doc.truncatedSampleCount += patch.incTruncated;
-      if (patch.meta !== undefined) doc.meta = structuredClone(patch.meta);
-
-      if (patch.addActorId && !doc.actorIds.includes(patch.addActorId)) {
-        doc.actorIds.push(patch.addActorId);
-        doc.affectedActorCount += 1;
-      }
-      if (patch.pushSample) {
-        doc.samples.push(structuredClone(patch.pushSample));
-        const max = patch.maxSamples ?? 10;
-        if (doc.samples.length > max) doc.samples = doc.samples.slice(-max);
-      }
-      if (patch.pushEventKey) {
-        doc.recentEventKeys.push(patch.pushEventKey);
-        const max = patch.maxEventKeys ?? 200;
-        if (doc.recentEventKeys.length > max) doc.recentEventKeys = doc.recentEventKeys.slice(-max);
-      }
-      if (patch.pushTriageEntry) {
-        doc.triageLog.push(structuredClone(patch.pushTriageEntry));
-        const max = patch.maxTriageLog ?? 20;
-        if (doc.triageLog.length > max) doc.triageLog = doc.triageLog.slice(-max);
-      }
+      applyRecordPatch(doc, patch);
 
       stmtUpdate.run(
         doc.kind,
