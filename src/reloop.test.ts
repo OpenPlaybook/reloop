@@ -116,6 +116,13 @@ test("reloop engine: dedup, truncation tracking, revision-aware reopen, rolling 
   // Resolving without resolvedRevision must still reopen on recurrence on current revision
   const uiResolved = await reloop.update(issue.id, { status: "resolved" }, { actor: "admin", actorType: "admin" });
   assert.equal(uiResolved?.status, "resolved");
+  const firstResolvedAt = uiResolved!.resolvedAt;
+  const firstResolvedExpiry = uiResolved!.expiresAt;
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const noteOnlyResolved = await reloop.update(issue.id, { resolutionNote: "Post-deploy verification note" }, { actor: "agent:test", actorType: "agent" });
+  assert.equal(noteOnlyResolved?.status, "resolved");
+  assert.equal(noteOnlyResolved?.resolvedAt, firstResolvedAt);
+  assert.equal(noteOnlyResolved?.expiresAt, firstResolvedExpiry);
   const reopenNoRev = await reloop.reportStrict({
     kind: "runtime_bug",
     domain: "billing",

@@ -169,30 +169,36 @@ async function callProject(
     body,
   });
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15_000);
-  try {
-    const response = await fetch(`${baseUrl}${normalizedPath}`, {
-      method,
-      headers: {
-        ...(body ? { "content-type": "application/json" } : {}),
-        [RELOOP_TS_HEADER]: ts,
-        [RELOOP_SIG_HEADER]: sig,
-        [RELOOP_ACTOR_HEADER]: actor,
-      },
-      ...(body ? { body } : {}),
-      signal: controller.signal,
-    });
-    const text = await response.text();
-    let data: unknown;
+  const maxAttempts = method.toUpperCase() === "GET" ? 2 : 1;
+  for (let attempt = 1; ; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15_000);
     try {
-      data = text ? JSON.parse(text) : null;
-    } catch {
-      data = { ok: false, error: "non_json_response", status: response.status, preview: text.slice(0, 200) };
+      const response = await fetch(`${baseUrl}${normalizedPath}`, {
+        method,
+        headers: {
+          ...(body ? { "content-type": "application/json" } : {}),
+          [RELOOP_TS_HEADER]: ts,
+          [RELOOP_SIG_HEADER]: sig,
+          [RELOOP_ACTOR_HEADER]: actor,
+        },
+        ...(body ? { body } : {}),
+        signal: controller.signal,
+      });
+      const text = await response.text();
+      let data: unknown;
+      try {
+        data = text ? JSON.parse(text) : null;
+      } catch {
+        data = { ok: false, error: "non_json_response", status: response.status, preview: text.slice(0, 200) };
+      }
+      return { status: response.status, data };
+    } catch (err) {
+      if (attempt >= maxAttempts) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    } finally {
+      clearTimeout(timer);
     }
-    return { status: response.status, data };
-  } finally {
-    clearTimeout(timer);
   }
 }
 

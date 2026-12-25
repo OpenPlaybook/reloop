@@ -493,7 +493,11 @@ export function createReloop<
     const now = new Date();
     const nowIso = now.toISOString();
     const isClosed = nextStatus === "resolved" || nextStatus === "ignored";
-    const resolvedAt = isClosed ? nowIso : null;
+    const resolvedAt = isClosed
+      ? existing.status === nextStatus && existing.resolvedAt
+        ? existing.resolvedAt
+        : nowIso
+      : null;
     const resolvedRevision = patch.resolvedRevision?.trim() || undefined;
     const fixCommit = patch.fixCommit?.trim() || undefined;
     const resolutionNote =
