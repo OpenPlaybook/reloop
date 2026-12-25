@@ -1,10 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
+const execFileAsync = promisify(execFile);
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { dirname } from "node:path";
 import { createMemoryStore } from "./adapters/memory.js";
 import { createSqliteStore } from "./adapters/sqlite.js";
+import { extractFixTrailersFromLog } from "./cli/index.js";
 import {
   RELOOP_ACTOR_HEADER,
   RELOOP_SIG_HEADER,
@@ -255,6 +263,189 @@ test("reloop http handler: HMAC fail-closed, 503 when unconfigured, protectedKin
     patchPath,
   );
   assert.equal(r403.status, 403);
+});
+
+test("reloop deploy sync, commit-only PATCH, trailer parser & CLI sync e2e", async (t) => {
+  // 1. Trailer parser (newest-first, multi-ID, multi-line, mixed case)
+  const sampleLog = [
+    "aaaa1111bbbb2222cccc3333dddd4444eeee5555\x1ffix: second\n\nreloop-fixes: 6b2e2178f0c10eb0cba56be1, 6b2e2178f0c10eb0cba56be2\x1e",
+    "1111222233334444555566667777888899990000\x1ffix: first\n\nReloop-Fixes: 6B2E2178F0C10EB0CBA56BE1\nReloop-Fixes: 6b2e2178f0c10eb0cba56be3\x1e",
+  ].join("\n");
+  const parsed = extractFixTrailersFromLog(sampleLog);
+  assert.equal(parsed.get("6b2e2178f0c10eb0cba56be1"), "aaaa1111bbbb2222cccc3333dddd4444eeee5555");
+  assert.equal(parsed.get("6b2e2178f0c10eb0cba56be2"), "aaaa1111bbbb2222cccc3333dddd4444eeee5555");
+  assert.equal(parsed.get("6b2e2178f0c10eb0cba56be3"), "1111222233334444555566667777888899990000");
+
+  // 2. Local HTTP server + memory store
+  const secret = "sync-test-secret-value";
+  const reloop = makeReloop(createMemoryStore(), () => "rev-before");
+  const handler = createReloopHttpHandler({ reloop, getSecret: () => secret });
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const body = Buffer.concat(chunks);
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const subpath = url.pathname.replace(/^\/api\/internal\/reloop/, "") || "/";
+    const headers = new Headers();
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (typeof v === "string") headers.set(k, v);
+    }
+    const response = await handler(
+      new Request(`http://127.0.0.1${url.pathname}${url.search}`, {
+        method: req.method,
+        headers,
+        body: req.method === "GET" || req.method === "HEAD" ? undefined : body,
+      }),
+      subpath,
+    );
+    res.statusCode = response.status;
+    response.headers.forEach((v, k) => res.setHeader(k, v));
+    res.end(Buffer.from(await response.arrayBuffer()));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  const baseUrl = `http://127.0.0.1:${port}/api/internal/reloop`;
+
+  const issueMain = await reloop.reportStrict({
+    kind: "runtime_bug",
+    domain: "billing",
+    area: "api",
+    code: "billing.api.main_fix",
+    title: "Main fix issue",
+    appRevision: "rev-before",
+  });
+  const issueBranch = await reloop.reportStrict({
+    kind: "runtime_bug",
+    domain: "billing",
+    area: "api",
+    code: "billing.api.branch_fix",
+    title: "Branch fix issue",
+    appRevision: "rev-before",
+  });
+  const issueUnlinked = await reloop.reportStrict({
+    kind: "runtime_bug",
+    domain: "billing",
+    area: "api",
+    code: "billing.api.unlinked_fix",
+    title: "Unlinked trailer fix",
+    appRevision: "rev-before",
+  });
+
+  // 3. Commit-only PATCH (without status) must succeed
+  const ts = String(Math.floor(Date.now() / 1000));
+  const commitBody = JSON.stringify({ fixCommit: "deadbeef12345" });
+  const commitPath = `/issues/${issueBranch.id}`;
+  const commitSig = signReloopRequest({ secret, ts, method: "PATCH", pathAndQuery: commitPath, body: commitBody });
+  const commitRes = await handler(
+    new Request(`${baseUrl}${commitPath}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", [RELOOP_TS_HEADER]: ts, [RELOOP_SIG_HEADER]: commitSig },
+      body: commitBody,
+    }),
+    commitPath,
+  );
+  assert.equal(commitRes.status, 200);
+  assert.equal((await reloop.getById(issueBranch.id))?.fixCommit, "deadbeef12345");
+  assert.equal((await reloop.summary()).assignmentCounts.fixedPendingDeploy, 1);
+
+  // 4. Temp git repo + CLI sync --push & sync --deploy (spawn real bin/reloop.mjs)
+  const repoDir = mkdtempSync(join(tmpdir(), "reloop-git-sync-"));
+  const binPath = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "reloop.mjs");
+  t.after(() => {
+    server.close();
+    rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  const gitExec = (args: string[]) =>
+    execFileSync("git", args, { cwd: repoDir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+
+  gitExec(["init", "-b", "main"]);
+  gitExec(["config", "user.email", "test@example.com"]);
+  gitExec(["config", "user.name", "Reloop Test"]);
+  writeFileSync(join(repoDir, "a.txt"), "base\n");
+  gitExec(["add", "."]);
+  gitExec(["commit", "-m", "chore: base"]);
+  const baseSha = gitExec(["rev-parse", "HEAD"]);
+
+  // Feature branch commit must be skipped on push sync
+  gitExec(["checkout", "-b", "feat/wip"]);
+  writeFileSync(join(repoDir, "b.txt"), "wip\n");
+  gitExec(["add", "."]);
+  gitExec(["commit", "-m", `fix: branch\n\nReloop-Fixes: ${issueBranch.id}`]);
+
+  const captureCli = async (cliArgs: string[]) => {
+    const { stdout } = await execFileAsync(process.execPath, [binPath, ...cliArgs], {
+      cwd: repoDir,
+      encoding: "utf8",
+      env: { ...process.env, RELOOP_URL: baseUrl, RELOOP_SECRET: secret },
+    });
+    return JSON.parse(stdout) as Record<string, unknown>;
+  };
+
+  const branchJson = await captureCli(["sync", "--push"]);
+  assert.equal(branchJson.skippedBranch, "feat/wip");
+
+  // Main commits with Reloop-Fixes trailers
+  gitExec(["checkout", "main"]);
+  writeFileSync(join(repoDir, "a.txt"), "fixed\n");
+  gitExec(["add", "."]);
+  gitExec(["commit", "-m", `fix: main\n\nReloop-Fixes: ${issueMain.id}`]);
+  const mainFixSha = gitExec(["rev-parse", "HEAD"]);
+
+  const pushJson = (await captureCli(["sync", "--push", "--range", `${baseSha}..HEAD`])) as {
+    synced: Array<{ id: string; fixCommit: string }>;
+  };
+  assert.equal(pushJson.synced.length, 1);
+  assert.equal(pushJson.synced[0]!.id, issueMain.id);
+
+  const afterPush = await reloop.getById(issueMain.id);
+  assert.equal(afterPush?.status, "triaged");
+  assert.equal(afterPush?.fixCommit, mainFixSha);
+  assert.equal((await reloop.summary()).assignmentCounts.fixedPendingDeploy, 2);
+
+  // Add second commit referencing issueUnlinked directly on deploy sync
+  writeFileSync(join(repoDir, "c.txt"), "second\n");
+  gitExec(["add", "."]);
+  gitExec(["commit", "-m", `fix: unlinked\n\nReloop-Fixes: ${issueUnlinked.id}`]);
+  const deploySha = gitExec(["rev-parse", "HEAD"]);
+
+  const deployJson = (await captureCli(["sync", "--deploy", deploySha, "--depth", "10"])) as {
+    ok: boolean;
+    resolved: Array<{ id: string }>;
+  };
+  assert.equal(deployJson.ok, true);
+  assert.deepEqual(
+    deployJson.resolved.map((r) => r.id).sort(),
+    [issueMain.id, issueUnlinked.id].sort(),
+  );
+
+  // Branch-only issue MUST remain unresolved (non-ancestor guard)
+  assert.equal((await reloop.getById(issueBranch.id))?.status, "open");
+  assert.equal((await reloop.getById(issueMain.id))?.status, "resolved");
+  assert.equal((await reloop.getById(issueMain.id))?.resolvedRevision, deploySha);
+  assert.equal((await reloop.getById(issueUnlinked.id))?.status, "resolved");
+  assert.equal((await reloop.getById(issueMain.id))?.triageLog.at(-1)?.note, `Deployed in ${deploySha.slice(0, 7)}`);
+  assert.equal((await reloop.summary()).assignmentCounts.fixedPendingDeploy, 1);
+
+  // Pre-fix straggler stays resolved; new revision reopens
+  const straggler = await reloop.reportStrict({
+    kind: "runtime_bug",
+    domain: "billing",
+    area: "api",
+    code: "billing.api.main_fix",
+    title: "Main fix issue",
+    appRevision: "rev-before",
+  });
+  assert.equal(straggler.reopened, false);
+  const regression = await reloop.reportStrict({
+    kind: "runtime_bug",
+    domain: "billing",
+    area: "api",
+    code: "billing.api.main_fix",
+    title: "Main fix issue",
+    appRevision: deploySha,
+  });
+  assert.equal(regression.reopened, true);
 });
 
 test("reloop sqlite store persists & prunes expired records", async () => {

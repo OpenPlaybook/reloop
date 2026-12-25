@@ -16,7 +16,7 @@ Zero-runtime-dependency, headless TypeScript SDK for self-evolving issue trackin
 - `@openplaybook/reloop/memory` — In-memory adapter for unit tests.
 - `@openplaybook/reloop/http` — Framework-agnostic HMAC-signed `(Request, subpath) => Response` handler.
 
-## 5-Command CLI
+## 6-Command CLI
 
 ```bash
 reloop status [--schema] [--all]
@@ -24,6 +24,7 @@ reloop list [--owner me|none|any|claimed|<id>|<ref>] [--code <exact|prefix*>] [-
 reloop show <id>
 reloop set <id> [--status <s>] [--assign <id|none> --label <name> --ref <uri>] [--claim] [--commit <sha>] [--rev <sha>] [--note <text>]
 reloop meta --scope <host|sdk> --action <action> --title <t> [--summary <s>] [--target <code|issueId>] [--field <name>]
+reloop sync --push [--range <base..head>] [--dry-run] | --deploy [<rev>] [--depth 50] [--dry-run]
 ```
 
 Output is pretty-printed automatically on interactive TTYs and compact JSON when piped. Register projects in `~/.config/reloop/projects.json` and place a non-secret `.reloop.json` at the root of each host repository.

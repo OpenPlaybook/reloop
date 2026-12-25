@@ -19,6 +19,8 @@ import {
   type ReloopLimits,
   type ReloopListPayload,
   type ReloopListQuery,
+  type ReloopMarkDeployedInput,
+  type ReloopMarkDeployedResult,
   type ReloopMetaInput,
   type ReloopPolicy,
   type ReloopRefSchema,
@@ -570,7 +572,9 @@ export function createReloop<
           ? `Claimed by ${nextAssignee.label}`
           : actionName === "unassign"
             ? "Unassigned"
-            : undefined);
+            : nextStatus === "resolved" && resolvedRevision
+              ? `Deployed in ${resolvedRevision.slice(0, 7)}`
+              : undefined);
 
     const logEntry: TriageLogEntry = {
       at: nowIso,
@@ -619,8 +623,10 @@ export function createReloop<
       unassignedTriaged: 0,
       assignedPending: 0,
       claimedInProgress: 0,
+      fixedPendingDeploy: 0,
     };
     for (const d of businessUnresolved) {
+      if (d.fixCommit && !d.resolvedRevision) assignmentCounts.fixedPendingDeploy += 1;
       if (d.assignee?.claimedAt) assignmentCounts.claimedInProgress += 1;
       else if (d.assignee) assignmentCounts.assignedPending += 1;
       else if (d.status === "triaged") assignmentCounts.unassignedTriaged += 1;
@@ -709,6 +715,65 @@ export function createReloop<
     };
   }
 
+  async function markDeployed(
+    input: ReloopMarkDeployedInput,
+    ctx: ReloopUpdateContext,
+  ): Promise<ReloopMarkDeployedResult> {
+    const revision = clipString(input.revision, 80).value;
+    if (!revision) {
+      throw new ReloopError("invalid_revision", 400);
+    }
+    const commits = Array.isArray(input.commits)
+      ? input.commits
+          .map((c) => (typeof c === "string" ? c.trim().toLowerCase() : ""))
+          .filter((c) => /^[0-9a-f]{7,64}$/.test(c))
+      : [];
+    const fixes = new Map<string, string>();
+    if (input.fixes && typeof input.fixes === "object") {
+      for (const [id, sha] of Object.entries(input.fixes)) {
+        const cleanId = id.trim();
+        const cleanSha = typeof sha === "string" ? sha.trim().toLowerCase() : "";
+        if (cleanId && cleanSha) fixes.set(cleanId, cleanSha);
+      }
+    }
+
+    const allDocs = await store.listAll(500);
+    const unresolved = allDocs.filter((d) => d.status === "open" || d.status === "triaged");
+    const resolved: Array<{ id: string; fixCommit?: string }> = [];
+    let skipped = 0;
+
+    for (const doc of unresolved) {
+      let matchedCommit: string | undefined;
+      const explicitFix = fixes.get(doc.id);
+      if (explicitFix) {
+        matchedCommit = explicitFix;
+      } else if (doc.fixCommit) {
+        const fc = doc.fixCommit.trim().toLowerCase();
+        if (fc.length >= 7 && commits.some((c) => c === fc || c.startsWith(fc) || fc.startsWith(c))) {
+          matchedCommit = doc.fixCommit.trim();
+        }
+      }
+      if (!matchedCommit) {
+        skipped += 1;
+        continue;
+      }
+      const updated = await update(
+        doc.id,
+        {
+          status: "resolved",
+          fixCommit: matchedCommit,
+          resolvedRevision: revision,
+        },
+        ctx,
+      );
+      if (updated) {
+        resolved.push({ id: updated.id, fixCommit: updated.fixCommit ?? matchedCommit });
+      }
+    }
+
+    return { ok: true, revision, resolved, skipped };
+  }
+
   async function prune(now?: Date): Promise<number> {
     return store.pruneExpired(now ?? new Date());
   }
@@ -721,6 +786,7 @@ export function createReloop<
     getById,
     countUnresolved,
     update,
+    markDeployed,
     summary,
     getSchema,
     prune,

@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import {
   RELOOP_ACTOR_HEADER,
   RELOOP_SIG_HEADER,
@@ -13,8 +14,59 @@ type ParsedArgs = {
   booleans: Set<string>;
 };
 
-const BOOLEAN_FLAGS = new Set(["all", "schema", "claim", "help", "h"]);
+const BOOLEAN_FLAGS = new Set(["all", "schema", "claim", "push", "deploy", "dry-run", "force", "help", "h"]);
 const OBJECT_ID_RE = /^[0-9a-f]{24}$/i;
+const FIX_TRAILER_LINE_RE = /^\s*Reloop-Fixes\s*:\s*(.+)$/gim;
+const FIX_ID_TOKEN_RE = /\b(?:[0-9a-f]{24}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/gi;
+
+/** Parse `git log --format=%H%x1f%B%x1e` output (newest-first); latest commit wins per ID. */
+export function extractFixTrailersFromLog(raw: string): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const record of raw.split("\x1e")) {
+    const trimmed = record.trim();
+    if (!trimmed) continue;
+    const sep = trimmed.indexOf("\x1f");
+    if (sep === -1) continue;
+    const sha = trimmed.slice(0, sep).trim().toLowerCase();
+    const body = trimmed.slice(sep + 1);
+    if (!/^[0-9a-f]{7,64}$/.test(sha)) continue;
+    FIX_TRAILER_LINE_RE.lastIndex = 0;
+    let lineMatch: RegExpExecArray | null;
+    while ((lineMatch = FIX_TRAILER_LINE_RE.exec(body)) !== null) {
+      FIX_ID_TOKEN_RE.lastIndex = 0;
+      let idMatch: RegExpExecArray | null;
+      while ((idMatch = FIX_ID_TOKEN_RE.exec(lineMatch[1]!)) !== null) {
+        const id = idMatch[0].toLowerCase();
+        if (!map.has(id)) map.set(id, sha);
+      }
+    }
+  }
+  return map;
+}
+
+function runGit(args: string[]): string {
+  return execFileSync("git", args, {
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+}
+
+function resolveDefaultPushRange(): string | null {
+  for (const candidate of ["@{upstream}", "origin/main"]) {
+    try {
+      runGit(["rev-parse", "--verify", candidate]);
+      return `${candidate}..HEAD`;
+    } catch {
+      // try next
+    }
+  }
+  return null;
+}
+
+function shortSha(sha: string): string {
+  return sha.length > 9 ? sha.slice(0, 9) : sha;
+}
 
 function parseArgs(argv: string[]): ParsedArgs {
   const command = argv[0] ?? "help";
@@ -168,6 +220,8 @@ Usage:
   reloop meta --scope <host|sdk> --action <action> --title <t> [--summary <s>]
               [--target <code|issueId>] [--field <name>] [--domain <d>] [--area <a>]
               [--severity <low|medium|high>] [--project <name>]
+  reloop sync --push [--range <base..head>] [--force] [--dry-run] [--project <name>]
+  reloop sync --deploy [<rev>] [--depth <N>] [--dry-run] [--project <name>]
 `);
 }
 
@@ -359,6 +413,104 @@ export async function main(argv: string[]): Promise<number> {
       meta,
     };
     const res = await callProject(targets[0]!, "POST", "/issues", body);
+    writeOut(res.data);
+    return res.status >= 200 && res.status < 300 ? 0 : 1;
+  }
+
+  if (parsed.command === "sync") {
+    const isPush = parsed.booleans.has("push");
+    const isDeploy = parsed.booleans.has("deploy");
+    const dryRun = parsed.booleans.has("dry-run");
+    const force = parsed.booleans.has("force");
+    if (isPush === isDeploy) {
+      throw new Error("Usage: reloop sync --push [...] OR reloop sync --deploy [<rev>] [...]");
+    }
+
+    if (isPush) {
+      const explicitRange = getFlag(parsed, "range");
+      const branch = runGit(["rev-parse", "--abbrev-ref", "HEAD"]);
+      if (branch !== "main" && branch !== "master" && !force && !explicitRange) {
+        writeOut({ ok: true, mode: "push", skippedBranch: branch, synced: [], skipped: [] });
+        return 0;
+      }
+      const range = explicitRange ?? resolveDefaultPushRange();
+      if (!range) {
+        writeOut({ ok: true, mode: "push", synced: [], skipped: [], note: "no_base_ref" });
+        return 0;
+      }
+      const rawLog = runGit(["log", "--format=%H%x1f%B%x1e", range]);
+      const fixes = extractFixTrailersFromLog(rawLog);
+      if (fixes.size === 0) {
+        writeOut({ ok: true, mode: "push", range, synced: [], skipped: [] });
+        return 0;
+      }
+      const target = targets[0]!;
+      const synced: Array<{ id: string; fixCommit: string }> = [];
+      const skipped: Array<{ id: string; reason: string }> = [];
+
+      for (const [issueId, commitSha] of fixes.entries()) {
+        const getRes = await callProject(target, "GET", `/issues/${encodeURIComponent(issueId)}`);
+        if (getRes.status === 404) {
+          skipped.push({ id: issueId, reason: "not_found" });
+          continue;
+        }
+        if (getRes.status < 200 || getRes.status >= 300) {
+          skipped.push({ id: issueId, reason: `fetch_failed_${getRes.status}` });
+          continue;
+        }
+        const item = (getRes.data as { item?: { status?: string; fixCommit?: string | null; resolutionNote?: string } }).item;
+        if (!item) {
+          skipped.push({ id: issueId, reason: "missing_item" });
+          continue;
+        }
+        if (item.status === "resolved" || item.status === "ignored") {
+          skipped.push({ id: issueId, reason: `already_${item.status}` });
+          continue;
+        }
+        const existingCommit = (item.fixCommit ?? "").trim().toLowerCase();
+        if (
+          existingCommit &&
+          existingCommit.length >= 7 &&
+          (existingCommit === commitSha || existingCommit.startsWith(commitSha) || commitSha.startsWith(existingCommit))
+        ) {
+          skipped.push({ id: issueId, reason: "commit_already_recorded" });
+          continue;
+        }
+        if (dryRun) {
+          synced.push({ id: issueId, fixCommit: commitSha });
+          continue;
+        }
+        const patchBody: Record<string, unknown> = {
+          status: "triaged",
+          fixCommit: commitSha,
+          ...(item.resolutionNote?.trim()
+            ? {}
+            : { resolutionNote: `Fix pushed in ${shortSha(commitSha)}; awaiting deploy` }),
+        };
+        const patchRes = await callProject(target, "PATCH", `/issues/${encodeURIComponent(issueId)}`, patchBody);
+        if (patchRes.status >= 200 && patchRes.status < 300) {
+          synced.push({ id: issueId, fixCommit: commitSha });
+        } else {
+          skipped.push({ id: issueId, reason: `patch_failed_${patchRes.status}` });
+        }
+      }
+      writeOut({ ok: true, mode: "push", dryRun, range, synced, skipped });
+      return 0;
+    }
+
+    const revArg = parsed.positionals[0] || "HEAD";
+    const depthRaw = Number.parseInt(getFlag(parsed, "depth") ?? "50", 10);
+    const depth = Number.isSafeInteger(depthRaw) && depthRaw > 0 ? Math.min(depthRaw, 500) : 50;
+    const sha = runGit(["rev-parse", revArg]);
+    const commitsRaw = runGit(["rev-list", "-n", String(depth), sha]);
+    const commits = commitsRaw ? commitsRaw.split(/\r?\n/).filter(Boolean) : [];
+    const logRaw = runGit(["log", "-n", String(depth), "--format=%H%x1f%B%x1e", sha]);
+    const fixes = Object.fromEntries(extractFixTrailersFromLog(logRaw).entries());
+    if (dryRun) {
+      writeOut({ ok: true, mode: "deploy", dryRun: true, revision: sha, commitCount: commits.length, fixes });
+      return 0;
+    }
+    const res = await callProject(targets[0]!, "POST", "/deploy", { revision: sha, commits, fixes });
     writeOut(res.data);
     return res.status >= 200 && res.status < 300 ? 0 : 1;
   }

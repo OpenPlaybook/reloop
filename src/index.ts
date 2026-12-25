@@ -34,6 +34,8 @@ export {
   type ReloopMetaInput,
   type ReloopUpdateInput,
   type ReloopUpdateContext,
+  type ReloopMarkDeployedInput,
+  type ReloopMarkDeployedResult,
   type ReloopListQuery,
   type ReloopListPayload,
   type ReloopSummaryEntry,

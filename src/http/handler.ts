@@ -282,6 +282,51 @@ export function createReloopHttpHandler<
         return json({ ok: true, ...created, item }, created.created ? 201 : 200);
       }
 
+      if (method === "POST" && normalizedPath === "/deploy") {
+        let body: Record<string, unknown>;
+        try {
+          const parsed = JSON.parse(rawBody || "{}");
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return json({ ok: false, error: "invalid_json" }, 400);
+          }
+          body = parsed as Record<string, unknown>;
+        } catch {
+          return json({ ok: false, error: "invalid_json" }, 400);
+        }
+        const revision = typeof body.revision === "string" ? body.revision.trim() : "";
+        if (!revision) {
+          return json({ ok: false, error: "invalid_revision" }, 400);
+        }
+        const commits = Array.isArray(body.commits)
+          ? body.commits.filter((c): c is string => typeof c === "string")
+          : undefined;
+        let fixes: Record<string, string> | undefined;
+        if (body.fixes && typeof body.fixes === "object" && !Array.isArray(body.fixes)) {
+          fixes = {};
+          for (const [k, v] of Object.entries(body.fixes as Record<string, unknown>)) {
+            if (typeof v === "string" && v.trim()) fixes[k] = v.trim();
+          }
+        }
+        const result = await options.reloop.markDeployed(
+          { revision, commits, fixes },
+          { actor, actorType: "agent" },
+        );
+        for (const item of result.resolved) {
+          await options.onAudit?.({
+            action: "update",
+            actor,
+            targetId: item.id,
+            request,
+            metadata: {
+              status: "resolved",
+              resolvedRevision: result.revision,
+              ...(item.fixCommit ? { fixCommit: item.fixCommit } : {}),
+            },
+          });
+        }
+        return json(result, 200);
+      }
+
       const idMatch = normalizedPath.match(/^\/issues\/([^/]+)$/);
       if (idMatch) {
         let id: string;
@@ -332,7 +377,10 @@ export function createReloopHttpHandler<
             };
           }
           const claim = body.claim === true;
-          if (!status && assignee === undefined && !claim) {
+          const hasCommit = typeof body.fixCommit === "string" && body.fixCommit.trim().length > 0;
+          const hasRev = typeof body.resolvedRevision === "string" && body.resolvedRevision.trim().length > 0;
+          const hasNote = typeof body.resolutionNote === "string";
+          if (!status && assignee === undefined && !claim && !hasCommit && !hasRev && !hasNote) {
             return json({ ok: false, error: "invalid_status" }, 400);
           }
 

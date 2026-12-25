@@ -240,6 +240,19 @@ export type ReloopUpdateContext = {
   actorType: "human" | "admin" | "agent" | "system";
 };
 
+export type ReloopMarkDeployedInput = {
+  revision: string;
+  commits?: string[];
+  fixes?: Record<string, string>;
+};
+
+export type ReloopMarkDeployedResult = {
+  ok: true;
+  revision: string;
+  resolved: Array<{ id: string; fixCommit?: string }>;
+  skipped: number;
+};
+
 export type ReloopListQuery<
   TDomain extends string = string,
   TArea extends string = string,
@@ -310,6 +323,7 @@ export type ReloopSummaryPayload = {
     unassignedTriaged: number;
     assignedPending: number;
     claimedInProgress: number;
+    fixedPendingDeploy: number;
   };
   topRecent: ReloopSummaryEntry[];
   topFrequent: ReloopSummaryEntry[];
