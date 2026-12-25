@@ -13,7 +13,8 @@ type ParsedArgs = {
   booleans: Set<string>;
 };
 
-const BOOLEAN_FLAGS = new Set(["all", "pretty", "help", "h", "unassigned", "assigned", "claimed", "clear"]);
+const BOOLEAN_FLAGS = new Set(["all", "schema", "claim", "help", "h"]);
+const OBJECT_ID_RE = /^[0-9a-f]{24}$/i;
 
 function parseArgs(argv: string[]): ParsedArgs {
   const command = argv[0] ?? "help";
@@ -31,9 +32,8 @@ function parseArgs(argv: string[]): ParsedArgs {
       const eq = token.indexOf("=");
       if (eq !== -1) {
         const key = token.slice(2, eq);
-        const val = token.slice(eq + 1);
         const arr = flags.get(key) ?? [];
-        arr.push(val);
+        arr.push(token.slice(eq + 1));
         flags.set(key, arr);
         continue;
       }
@@ -67,20 +67,34 @@ function getFlag(parsed: ParsedArgs, name: string): string | undefined {
   return arr && arr.length > 0 ? arr[arr.length - 1] : undefined;
 }
 
-function getAllFlags(parsed: ParsedArgs, name: string): string[] {
-  return parsed.flags.get(name) ?? [];
-}
-
 function parseSince(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
   const rel = raw.match(/^(\d+)([dhm])$/);
-  if (rel) {
-    const n = Number(rel[1]);
-    const unit = rel[2];
-    const mult = unit === "d" ? 86_400_000 : unit === "h" ? 3_600_000 : 60_000;
-    return new Date(Date.now() - n * mult).toISOString();
+  if (!rel) return raw;
+  const mult = rel[2] === "d" ? 86_400_000 : rel[2] === "h" ? 3_600_000 : 60_000;
+  return new Date(Date.now() - Number(rel[1]) * mult).toISOString();
+}
+
+function applyOwnerFilter(qs: URLSearchParams, raw: string | undefined): void {
+  const owner = raw?.trim();
+  if (!owner) return;
+  if (owner === "none") {
+    qs.set("assignment", "unassigned");
+  } else if (owner === "any") {
+    qs.set("assignment", "assigned");
+  } else if (owner === "claimed") {
+    qs.set("assignment", "claimed");
+  } else if (owner === "me") {
+    const convId = process.env.ANTIGRAVITY_CONVERSATION_ID?.trim();
+    if (!convId) {
+      throw new Error("ANTIGRAVITY_CONVERSATION_ID is unset; pass --owner <id|uri> explicitly.");
+    }
+    qs.set("assigneeRef", `conversation://${convId}`);
+  } else if (owner.includes("://")) {
+    qs.set("assigneeRef", owner);
+  } else {
+    qs.set("assignee", owner);
   }
-  return raw;
 }
 
 async function callProject(
@@ -130,40 +144,35 @@ async function callProject(
   }
 }
 
-function writeOut(data: unknown, pretty: boolean): void {
-  process.stdout.write(`${JSON.stringify(data, null, pretty ? 2 : 0)}\n`);
+function writeOut(data: unknown): void {
+  const space = process.stdout.isTTY ? 2 : 0;
+  process.stdout.write(`${JSON.stringify(data, null, space)}\n`);
 }
 
 function printHelp(): void {
-  const text = `reloop — Self-evolving issue & telemetry loop CLI
+  process.stdout.write(`reloop — Self-evolving issue & telemetry loop CLI
 
 Usage:
-  reloop projects
-  reloop schema [--project <name>] [--pretty]
-  reloop summary [--project <name> | --all] [--pretty]
-  reloop list [--project <name> | --all] [--kind <k>] [--domain <d>] [--area <a>]
-              [--code <c>] [--code-prefix <p>] [--status <unresolved|open|triaged|resolved|ignored|all>]
-              [--assignee <id>] [--assignee-ref <ref>] [--unassigned | --assigned | --claimed]
-              [--scope <host|sdk>] [--ref key=val ...] [--revision <sha>] [--since <7d|24h|ISO>]
-              [--q <text>] [--sort <recent|count>] [--page N] [--limit N] [--pretty]
-  reloop show <id> [--project <name>] [--pretty]
-  reloop assign <id> (--to <id> --label <name> [--ref <uri>] | --clear) [--status <s>]
-                [--note <text>] [--project <name>] [--pretty]
-  reloop claim <id> [--to <id>] [--label <name>] [--ref <uri>] [--note <text>]
-               [--project <name>] [--pretty]
-  reloop update <id> --status <open|triaged|resolved|ignored> [--note <text>]
-                [--commit <sha>] [--revision <sha>] [--project <name>] [--pretty]
-  reloop meta --scope <host|sdk> --action <action> --title <t> --summary <s>
-              [--target-code <c>] [--target-issue <id>] [--target-fingerprint <fp>]
-              [--field <name>] [--domain <d>] [--area <a>] [--suggestion <text>]
-              [--severity <low|medium|high>] [--event-key <k>] [--project <name>] [--pretty]
-`;
-  process.stdout.write(text);
+  reloop status [--schema] [--all] [--project <name>]
+  reloop list [--kind <k>] [--domain <d>] [--area <a>] [--code <exact|prefix*>]
+              [--status <unresolved|open|triaged|resolved|ignored|all>]
+              [--owner <me|none|any|claimed|id|ref>] [--scope <host|sdk>]
+              [--ref key=val ...] [--revision <sha>] [--since <7d|24h|ISO>]
+              [--q <text>] [--sort <recent|count>] [--page N] [--limit N]
+              [--all] [--project <name>]
+  reloop show <id> [--project <name>]
+  reloop set <id> [--status <open|triaged|resolved|ignored>]
+             [--assign <id|none> [--label <name>] [--ref <uri>]]
+             [--claim] [--commit <sha>] [--rev <sha>] [--note <text>]
+             [--project <name>]
+  reloop meta --scope <host|sdk> --action <action> --title <t> [--summary <s>]
+              [--target <code|issueId>] [--field <name>] [--domain <d>] [--area <a>]
+              [--severity <low|medium|high>] [--project <name>]
+`);
 }
 
 export async function main(argv: string[]): Promise<number> {
   const parsed = parseArgs(argv);
-  const pretty = parsed.booleans.has("pretty");
   const all = parsed.booleans.has("all");
   const projectName = getFlag(parsed, "project");
 
@@ -172,42 +181,48 @@ export async function main(argv: string[]): Promise<number> {
     return 0;
   }
 
-  if (parsed.command === "projects") {
-    const projects = loadGlobalProjects().map((p) => ({
+  const targets = resolveTargetProjects({ projectName, all });
+
+  if (parsed.command === "status") {
+    const includeSchema = parsed.booleans.has("schema");
+    if (!all) {
+      const target = targets[0]!;
+      const [sumRes, schemaRes] = await Promise.all([
+        callProject(target, "GET", "/summary"),
+        includeSchema ? callProject(target, "GET", "/schema") : Promise.resolve(null),
+      ]);
+      const out = includeSchema
+        ? { ...(sumRes.data as Record<string, unknown>), schema: schemaRes?.data ?? null }
+        : sumRes.data;
+      writeOut(out);
+      const ok = sumRes.status >= 200 && sumRes.status < 300 && (!schemaRes || (schemaRes.status >= 200 && schemaRes.status < 300));
+      return ok ? 0 : 1;
+    }
+
+    const configured = loadGlobalProjects().map((p) => ({
       name: p.name,
       url: p.url,
       repoPath: p.repoPath ?? null,
-      hasSecret: Boolean(p.secret),
     }));
-    writeOut({ ok: true, projects }, pretty);
-    return 0;
-  }
-
-  const targets = resolveTargetProjects({ projectName, all });
-
-  if (parsed.command === "schema") {
-    const res = await callProject(targets[0]!, "GET", "/schema");
-    writeOut(res.data, pretty);
-    return res.status >= 200 && res.status < 300 ? 0 : 1;
-  }
-
-  if (parsed.command === "summary") {
-    if (!all) {
-      const res = await callProject(targets[0]!, "GET", "/summary");
-      writeOut(res.data, pretty);
-      return res.status >= 200 && res.status < 300 ? 0 : 1;
-    }
     const results = await Promise.all(
       targets.map(async (proj) => {
         try {
-          const res = await callProject(proj, "GET", "/summary");
-          return { project: proj.name, status: res.status, summary: res.data };
+          const [sumRes, schemaRes] = await Promise.all([
+            callProject(proj, "GET", "/summary"),
+            includeSchema ? callProject(proj, "GET", "/schema") : Promise.resolve(null),
+          ]);
+          return {
+            project: proj.name,
+            status: sumRes.status,
+            summary: sumRes.data,
+            ...(includeSchema ? { schema: schemaRes?.data ?? null } : {}),
+          };
         } catch (err) {
           return { project: proj.name, status: 0, error: err instanceof Error ? err.message : String(err) };
         }
       }),
     );
-    writeOut({ ok: results.every((r) => r.status >= 200 && r.status < 300), results }, pretty);
+    writeOut({ ok: results.every((r) => r.status >= 200 && r.status < 300), projects: configured, results });
     return results.some((r) => r.status >= 200 && r.status < 300) ? 0 : 1;
   }
 
@@ -218,16 +233,18 @@ export async function main(argv: string[]): Promise<number> {
     if (kind) qs.set("kind", kind);
     else if (scope) qs.set("kind", "meta_feedback");
     if (scope) qs.set("metaScope", scope);
+
+    const code = getFlag(parsed, "code");
+    if (code) {
+      if (code.endsWith("*")) qs.set("codePrefix", code.slice(0, -1));
+      else qs.set("code", code);
+    }
+    applyOwnerFilter(qs, getFlag(parsed, "owner"));
+
     for (const [flag, param] of [
       ["domain", "domain"],
       ["area", "area"],
-      ["code", "code"],
-      ["code-prefix", "codePrefix"],
-      ["fingerprint", "fingerprint"],
       ["status", "status"],
-      ["assignee", "assignee"],
-      ["assignee-ref", "assigneeRef"],
-      ["source", "source"],
       ["revision", "revision"],
       ["q", "q"],
       ["sort", "sort"],
@@ -237,12 +254,9 @@ export async function main(argv: string[]): Promise<number> {
       const val = getFlag(parsed, flag);
       if (val) qs.set(param, val);
     }
-    if (parsed.booleans.has("unassigned")) qs.set("assignment", "unassigned");
-    else if (parsed.booleans.has("claimed")) qs.set("assignment", "claimed");
-    else if (parsed.booleans.has("assigned")) qs.set("assignment", "assigned");
     const since = parseSince(getFlag(parsed, "since"));
     if (since) qs.set("since", since);
-    for (const refPair of getAllFlags(parsed, "ref")) {
+    for (const refPair of parsed.flags.get("ref") ?? []) {
       const eq = refPair.indexOf("=");
       if (eq > 0) qs.set(`ref.${refPair.slice(0, eq).trim()}`, refPair.slice(eq + 1).trim());
     }
@@ -251,7 +265,7 @@ export async function main(argv: string[]): Promise<number> {
 
     if (!all) {
       const res = await callProject(targets[0]!, "GET", path);
-      writeOut(res.data, pretty);
+      writeOut(res.data);
       return res.status >= 200 && res.status < 300 ? 0 : 1;
     }
 
@@ -270,81 +284,52 @@ export async function main(argv: string[]): Promise<number> {
       }),
     );
     const mergedItems = results.flatMap((r) => r.items);
-    writeOut(
-      {
-        ok: results.every((r) => r.status >= 200 && r.status < 300),
-        projects: results.map(({ items: _items, ...meta }) => meta),
-        total: mergedItems.length,
-        items: mergedItems,
-      },
-      pretty,
-    );
+    writeOut({
+      ok: results.every((r) => r.status >= 200 && r.status < 300),
+      projects: results.map(({ items: _items, ...meta }) => meta),
+      total: mergedItems.length,
+      items: mergedItems,
+    });
     return results.some((r) => r.status >= 200 && r.status < 300) ? 0 : 1;
   }
 
   if (parsed.command === "show") {
     const id = parsed.positionals[0];
-    if (!id) {
-      throw new Error("Usage: reloop show <id>");
-    }
+    if (!id) throw new Error("Usage: reloop show <id>");
     const res = await callProject(targets[0]!, "GET", `/issues/${encodeURIComponent(id)}`);
-    writeOut(res.data, pretty);
+    writeOut(res.data);
     return res.status >= 200 && res.status < 300 ? 0 : 1;
   }
 
-  if (parsed.command === "assign") {
+  if (parsed.command === "set") {
     const id = parsed.positionals[0];
-    const clear = parsed.booleans.has("clear");
-    const to = getFlag(parsed, "to");
+    if (!id) throw new Error("Usage: reloop set <id> [--status <s>] [--assign <id|none>] [--claim] [--commit <sha>] [--rev <sha>] [--note <text>]");
+    const body: Record<string, unknown> = {};
+    const status = getFlag(parsed, "status");
+    const assign = getFlag(parsed, "assign");
     const label = getFlag(parsed, "label");
     const ref = getFlag(parsed, "ref");
-    if (!id || (!clear && !to)) {
-      throw new Error("Usage: reloop assign <id> (--to <id> --label <name> [--ref <uri>] | --clear) [--note <text>]");
-    }
-    const body: Record<string, unknown> = clear
-      ? { assignee: null }
-      : { assignee: { id: to, label: label || to, ...(ref ? { ref } : {}) } };
-    const status = getFlag(parsed, "status");
-    const note = getFlag(parsed, "note");
-    if (status) body.status = status;
-    if (note !== undefined) body.resolutionNote = note;
-    const res = await callProject(targets[0]!, "PATCH", `/issues/${encodeURIComponent(id)}`, body);
-    writeOut(res.data, pretty);
-    return res.status >= 200 && res.status < 300 ? 0 : 1;
-  }
-
-  if (parsed.command === "claim") {
-    const id = parsed.positionals[0];
-    if (!id) {
-      throw new Error("Usage: reloop claim <id> [--to <id>] [--label <name>] [--ref <uri>] [--note <text>]");
-    }
-    const to = getFlag(parsed, "to");
-    const label = getFlag(parsed, "label");
-    const ref = getFlag(parsed, "ref");
-    const note = getFlag(parsed, "note");
-    const body: Record<string, unknown> = { claim: true };
-    if (to) body.assignee = { id: to, label: label || to, ...(ref ? { ref } : {}) };
-    if (note !== undefined) body.resolutionNote = note;
-    const res = await callProject(targets[0]!, "PATCH", `/issues/${encodeURIComponent(id)}`, body);
-    writeOut(res.data, pretty);
-    return res.status >= 200 && res.status < 300 ? 0 : 1;
-  }
-
-  if (parsed.command === "update") {
-    const id = parsed.positionals[0];
-    const status = getFlag(parsed, "status");
-    if (!id || !status) {
-      throw new Error("Usage: reloop update <id> --status <open|triaged|resolved|ignored> [--note ...] [--commit ...] [--revision ...]");
-    }
-    const body: Record<string, unknown> = { status };
+    const claim = parsed.booleans.has("claim");
     const note = getFlag(parsed, "note");
     const commit = getFlag(parsed, "commit");
-    const revision = getFlag(parsed, "revision");
+    const rev = getFlag(parsed, "rev");
+
+    if (status) body.status = status;
+    if (assign === "none") {
+      body.assignee = null;
+    } else if (assign) {
+      body.assignee = { id: assign, label: label || assign, ...(ref ? { ref } : {}) };
+    }
+    if (claim) body.claim = true;
     if (note !== undefined) body.resolutionNote = note;
     if (commit) body.fixCommit = commit;
-    if (revision) body.resolvedRevision = revision;
+    if (rev) body.resolvedRevision = rev;
+
+    if (Object.keys(body).length === 0) {
+      throw new Error("Specify at least one of --status, --assign, --claim, --commit, --rev, or --note.");
+    }
     const res = await callProject(targets[0]!, "PATCH", `/issues/${encodeURIComponent(id)}`, body);
-    writeOut(res.data, pretty);
+    writeOut(res.data);
     return res.status >= 200 && res.status < 300 ? 0 : 1;
   }
 
@@ -352,30 +337,29 @@ export async function main(argv: string[]): Promise<number> {
     const scope = getFlag(parsed, "scope");
     const action = getFlag(parsed, "action");
     const title = getFlag(parsed, "title");
-    const summary = getFlag(parsed, "summary") ?? title;
     if (!scope || !action || !title) {
-      throw new Error("Usage: reloop meta --scope <host|sdk> --action <action> --title <t> --summary <s>");
+      throw new Error("Usage: reloop meta --scope <host|sdk> --action <action> --title <t> [--summary <s>] [--target <code|issueId>] [--field <name>]");
     }
+    const target = getFlag(parsed, "target")?.trim();
+    const meta: Record<string, unknown> = { scope, action };
+    if (target) {
+      if (OBJECT_ID_RE.test(target)) meta.targetIssueId = target;
+      else meta.targetCode = target;
+    }
+    const field = getFlag(parsed, "field");
+    if (field) meta.fieldKey = field;
+
     const body: Record<string, unknown> = {
       kind: "meta_feedback",
       title,
-      summary,
+      summary: getFlag(parsed, "summary") ?? title,
       ...(getFlag(parsed, "domain") ? { domain: getFlag(parsed, "domain") } : {}),
       ...(getFlag(parsed, "area") ? { area: getFlag(parsed, "area") } : {}),
       ...(getFlag(parsed, "severity") ? { severity: getFlag(parsed, "severity") } : {}),
-      ...(getFlag(parsed, "event-key") ? { eventKey: getFlag(parsed, "event-key") } : {}),
-      meta: {
-        scope,
-        action,
-        ...(getFlag(parsed, "target-code") ? { targetCode: getFlag(parsed, "target-code") } : {}),
-        ...(getFlag(parsed, "target-issue") ? { targetIssueId: getFlag(parsed, "target-issue") } : {}),
-        ...(getFlag(parsed, "target-fingerprint") ? { targetFingerprint: getFlag(parsed, "target-fingerprint") } : {}),
-        ...(getFlag(parsed, "field") ? { fieldKey: getFlag(parsed, "field") } : {}),
-        ...(getFlag(parsed, "suggestion") ? { suggestion: getFlag(parsed, "suggestion") } : {}),
-      },
+      meta,
     };
     const res = await callProject(targets[0]!, "POST", "/issues", body);
-    writeOut(res.data, pretty);
+    writeOut(res.data);
     return res.status >= 200 && res.status < 300 ? 0 : 1;
   }
 
