@@ -15,7 +15,7 @@ type ParsedArgs = {
   booleans: Set<string>;
 };
 
-const BOOLEAN_FLAGS = new Set(["all", "schema", "claim", "push", "deploy", "dry-run", "force", "help", "h"]);
+const BOOLEAN_FLAGS = new Set(["all", "schema", "claim", "push", "deploy", "dry-run", "force", "help", "h", "json"]);
 const OBJECT_ID_RE = /^[0-9a-f]{24}$/i;
 let stdoutErrorHandled = false;
 
