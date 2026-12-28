@@ -5,17 +5,51 @@ const SECRET_KEY_RE =
 
 const UNSAFE_KEY_RE = /^(__proto__|constructor|prototype|\$)|\./;
 
-const SECRET_VALUE_PATTERNS: RegExp[] = [
-  /mongodb(?:\+srv)?:\/\/[^\s"'`]+/gi,
-  /\bBearer\s+[A-Za-z0-9._\-]{12,}/gi,
-  /\bsk-[A-Za-z0-9_\-]{16,}/g,
-];
+const CONNECTION_URI_RE = /\b(?:mongodb(?:\+srv)?|rediss?|postgres(?:ql)?|mysql):\/\/[^\s"'`]+/gi;
+const URL_WITH_QUERY_RE =
+  /(https?:\/\/[^\s"'?#]+|(?:^|(?<=[\s"'`(=:,]))\/[A-Za-z0-9._~:/@!$&'()*+,;=%-]+)\?([^\s"'#]+)/g;
+const URL_SECRET_PARAM_RE =
+  /(?:^|&)(?:_state|_rdfz_t|signature|ossaccesskeyid|accesskeyid|securitytoken|token|access_token|api_key|apikey|key|secret|password|passwd|sig)=/i;
+const AUTH_HEADER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+const JWT_RE = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
+const API_KEY_RE =
+  /\b(?:sk-[A-Za-z0-9_-]{16,}|LTAI[A-Za-z0-9]{12,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})/g;
+const SIGNATURE_KV_RE = /\b(hmac-sha256|ed25519)=[A-Za-z0-9._~+/=-]+/gi;
+const KV_SECRET_RE =
+  /\b(password|passwd|secret|token|api[_-]?key|access[_-]?key|access[_-]?token|ossaccesskeyid|accesskeyid|securitytoken|signature|_state|_rdfz_t|authorization)(["']?\s*[:=]\s*)(?:"([^"\r\n]+)"|'([^'\r\n]+)'|(\[(?:redacted|REDACTED)\]|[^\s"'&,;)}\]]+))/gi;
+const EMAIL_RE =
+  /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,10}[A-Za-z]{2,24}\b/g;
 
-function redactStringValue(raw: string): string {
+/**
+ * Redacts generic credentials, connection URIs, auth headers, JWTs, cloud/API keys,
+ * URL query secret parameters, KV secrets, and emails while preserving normal IDs and paths.
+ */
+export function redactSecrets(raw: string): string {
   let out = raw;
-  for (const re of SECRET_VALUE_PATTERNS) {
-    out = out.replace(re, "[redacted]");
-  }
+  out = out.replace(CONNECTION_URI_RE, "[redacted]");
+  out = out.replace(URL_WITH_QUERY_RE, (match, base: string, query: string) =>
+    URL_SECRET_PARAM_RE.test(query) ? `${base}?[redacted]` : match,
+  );
+  out = out.replace(AUTH_HEADER_RE, "$1 [redacted]");
+  out = out.replace(JWT_RE, "[redacted]");
+  out = out.replace(API_KEY_RE, "[redacted]");
+  out = out.replace(SIGNATURE_KV_RE, "$1=[redacted]");
+  out = out.replace(
+    KV_SECRET_RE,
+    (match, key: string, sep: string, dq?: string, sq?: string, bare?: string) => {
+      const val = dq ?? sq ?? bare ?? "";
+      if (!val || val === "[redacted]" || val === "[REDACTED]") {
+        return match;
+      }
+      if (key.toLowerCase() === "authorization" && /^(?:bearer|basic)(?:\s+\[(?:redacted|REDACTED)\])?$/i.test(val)) {
+        return match;
+      }
+      if (dq !== undefined) return `${key}${sep}"[redacted]"`;
+      if (sq !== undefined) return `${key}${sep}'[redacted]'`;
+      return `${key}${sep}[redacted]`;
+    },
+  );
+  out = out.replace(EMAIL_RE, "[redacted]");
   return out;
 }
 
@@ -24,7 +58,7 @@ export function clipString(
   maxLen: number,
 ): { value: string; truncated: boolean } {
   if (!value) return { value: "", truncated: false };
-  const trimmed = redactStringValue(String(value).trim());
+  const trimmed = redactSecrets(String(value).trim());
   if (trimmed.length > maxLen) {
     return { value: `${trimmed.slice(0, maxLen - 1)}…`, truncated: true };
   }

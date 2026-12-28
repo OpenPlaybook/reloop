@@ -50,4 +50,4 @@ export {
 
 export { createReloop, toPublicIssueItem, RELOOP_SDK_VERSION, type ReloopInstance } from "./core/engine.js";
 export { DEFAULT_RETENTION_POLICY, computeExpiresAt, resolveRetentionPolicy } from "./core/retention.js";
-export { sanitizeMetadata, sanitizeValue, clipString } from "./core/sanitize.js";
+export { sanitizeMetadata, sanitizeValue, clipString, redactSecrets } from "./core/sanitize.js";
