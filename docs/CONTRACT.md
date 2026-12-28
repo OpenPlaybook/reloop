@@ -11,10 +11,11 @@
 | :--- | :--- |
 | Package subpath exports (`.`, `./mongo`, `./sqlite`, `./memory`, `./http`) & `bin.reloop` | `package.json`, `src/index.ts`, `src/adapters/{mongo,sqlite,memory}.ts`, `src/http/index.ts` |
 | Core engine, `IssueStore` contract, retention & revision-aware reopen state machine | `src/core/{engine,types,retention}.ts` |
-| Storage adapters (incl. 7 Mongo indexes) & HTTP HMAC v1 protocol | `src/adapters/{mongo,sqlite,memory}.ts`, `src/http/{auth,handler}.ts` |
-| Secret/URI/JWT/query/KV/email redaction (`redactSecrets`, `clipString`, `sanitizeMetadata`) | `src/core/sanitize.ts` |
+| Storage adapters (incl. 7 Mongo indexes) & HTTP HMAC v1 protocol (`buildSignaturePayload`, `signReloopRequest`) | `src/adapters/{mongo,sqlite,memory}.ts`, `src/http/{auth,handler}.ts` |
+| Secret/URI/JWT/query/KV/email redaction (`redactSecrets`, `clipString`, `sanitizeMetadata`, `extraSecretParams?: string[]`) | `src/core/sanitize.ts` |
 | Golden redaction & negative-preservation test vectors (`GOLDEN_REDACTION_VECTORS`, `NEGATIVE_PRESERVATION_VECTORS`) | `src/sanitize.test.ts` |
-| 6-command CLI (`status`, `list`, `show`, `set`, `meta`, `sync`), `Reloop-Fixes` trailer spec & config loader | `src/cli/{index,config}.ts`, `README.md` |
+| 6-command CLI (`status`, `list`, `show`, `set`, `meta`, `sync`), `Reloop-Fixes` trailer parser (`extractFixTrailersFromLog`) & config loader | `src/core/trailers.ts`, `src/cli/{index,config}.ts`, `README.md` |
+| Build hygiene & CI (`tsconfig.build.json` excluding `*.test.ts` from `dist/`) | `tsconfig.build.json`, `.github/workflows/ci.yml` |
 | Agent operational workflow SOP | `skills/reloop/SKILL.md` |
 
 ---
@@ -31,7 +32,8 @@
 - **Pull-based infra integration**: Lower infrastructure services (control planes, gateways) **MUST NOT** import `@openplaybook/reloop` directly. Product hosts pull infra alerts via `/v1/admin/alerts?since=<cursor>` and ingest them idempotently using stable `eventKey` deduplication.
 - **Only real defects enter `runtime_bug`**: Expected `4xx`, auth rejection, client disconnects/`AbortError`/`499`/`503` maintenance, and user-input errors **MUST NOT** be reported as `runtime_bug`.
 - **Non-blocking & visible reporter failure**: Product 5xx hooks coalesce per-fingerprint in memory with a bounded ring buffer and enqueue non-blockingly; failures inside issue reporting itself log cleanly to `stderr` rather than recursively failing requests.
-- **Product-agnostic package & skill**: Neither `src/`, core redaction lists, nor packaged `skills/reloop/SKILL.md` (shipped in npm `files`) may contain product-specific domain names, param names, or example issue codes. Hosts inject product-specific secret param names via `extraSecretParams` rather than hardcoding them inside `src/core/sanitize.ts`.
+- **Product-agnostic package & skill**: Neither `src/`, core redaction lists, nor packaged `skills/reloop/SKILL.md` (shipped in npm `files`) may contain product-specific domain names, param names, or example issue codes. Hosts inject product-specific secret param names via `extraSecretParams?: string[]` (`RedactSecretsOptions` / `ReloopConfig`) rather than hardcoding them inside `src/core/sanitize.ts`.
+- **Retention & patch semantics**: `retention` `days=0` means immediate expiry. `PATCH /issues/:id` clears `fixCommit` / `resolvedRevision` when passed `null` and rejects empty/whitespace patches with `invalid_patch`.
 
 ### Evolution
 - Zero wire version numbers in stored issue records or HTTP payloads. Use `CONTRACT_CHANGELOG.md` and Expand → Migrate → Contract for breaking changes to exports, CLI flags, HTTP shapes, or golden redaction vectors.
