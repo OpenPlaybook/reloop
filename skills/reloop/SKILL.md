@@ -16,7 +16,7 @@ description: Query live production issues, triage/assign/claim across agent conv
 1. **Check before acting**: Inspect `reloop show <id>` + recent commits to rule out noise (user preconditions / 4xx) or already-fixed issues.
 2. **Claim ownership**: Run `reloop set <id> --claim --note "Investigating"` so sibling agents and the admin UI see `处理中`.
 3. **Fix with trailer**: Include `Reloop-Fixes: <id>` in your commit message footer. On `main` push, `reloop sync --push` marks `triaged + fixCommit` (`已修待上线`); after production deploy, `reloop sync --deploy` marks `resolved + resolvedRevision`.
-4. **Unblock live affected objects**: Fixing code only prevents future failures. After deploy, if `samples[].refs` point to live stuck objects (e.g. `opusId`), inspect their live state: never overwrite subsequent user edits; if still stuck and safely recoverable via an idempotent zero-overwrite path, recover and verify before closing; otherwise pause and hand the admin a ready-to-confirm recovery plan.
+4. **Unblock live affected objects**: Fixing code only prevents future failures. After deploy, if `samples[].refs` point to live stuck objects (e.g. `resourceId`), inspect their live state: never overwrite subsequent user edits; if still stuck and safely recoverable via an idempotent zero-overwrite path, recover and verify before closing; otherwise pause and hand the admin a ready-to-confirm recovery plan.
 5. **Meta-reflect**: If telemetry was missing, truncated, or noisy — or the SDK got in your way — submit a concise `reloop meta` note without secrets or PII.
 
 ## 2. Inspect & Filter
@@ -26,13 +26,13 @@ reloop status --schema                          # Counts (incl. fixedPendingDepl
 reloop status --all                             # Configured projects + cross-project summaries
 reloop list --owner none                        # Unassigned queue (for triage agents)
 reloop list --owner me                          # Assigned to current $ANTIGRAVITY_CONVERSATION_ID
-reloop list --code "grading.agent.*" --sort count
-reloop list --ref opusId=<id> --since 7d
+reloop list --code "agent.*" --sort count
+reloop list --ref resourceId=<id> --since 7d
 reloop list --all --scope sdk                   # Cross-project SDK evolution sweep
 reloop show <id>
 ```
 
-`--owner` accepts `me`, `none`, `any`, `claimed`, an agent ID (`agent:grading-identity`), or a ref URI (`conversation://...`). `--code` supports trailing `*` prefix matching. Drill down into logs/DB/NAS via `drilldownHints` **only** when `samples[].metadata` is insufficient.
+`--owner` accepts `me`, `none`, `any`, `claimed`, an agent ID (`agent:classifier`), or a ref URI (`conversation://...`). `--code` supports trailing `*` prefix matching. Drill down into logs/DB/NAS via `drilldownHints` **only** when `samples[].metadata` is insufficient.
 
 ## 3. Triage, Claim, Sync & Resolve
 

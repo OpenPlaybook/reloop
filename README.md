@@ -28,3 +28,9 @@ reloop sync --push [--range <base..head>] [--dry-run] | --deploy [<rev>] [--dept
 ```
 
 Output is pretty-printed automatically on interactive TTYs and compact JSON when piped. Register projects in `~/.config/reloop/projects.json` and place a non-secret `.reloop.json` at the root of each host repository.
+
+## Contracts & Architecture
+
+- External observability contract: [`docs/CONTRACT.md`](./docs/CONTRACT.md)
+- Contract evolution log: [`CONTRACT_CHANGELOG.md`](./CONTRACT_CHANGELOG.md)
+- Org 5-layer constitution: `../architecture/5-layer-architecture.md`
