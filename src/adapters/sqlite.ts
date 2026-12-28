@@ -77,9 +77,25 @@ export function createSqliteStore(options: SqliteStoreOptions): IssueStore & { c
     stmtPrune.run(now.toISOString());
   }
 
-  function loadAll(limit = 2000): IssueRecord[] {
-    return stmtAll
-      .all(limit)
+  function loadAll(limit = 2000, statuses?: string[]): IssueRecord[] {
+    if (statuses && statuses.length > 0) {
+      const placeholders = statuses.map(() => "?").join(", ");
+      const sql =
+        limit > 0
+          ? `SELECT payload FROM ${table} WHERE status IN (${placeholders}) ORDER BY last_seen_at DESC LIMIT ?`
+          : `SELECT payload FROM ${table} WHERE status IN (${placeholders}) ORDER BY last_seen_at DESC`;
+      const args = limit > 0 ? [...statuses, limit] : statuses;
+      return db
+        .prepare(sql)
+        .all(...args)
+        .map((row) => parseRow(row))
+        .filter((d): d is IssueRecord => d !== null);
+    }
+    const rows =
+      limit > 0
+        ? stmtAll.all(limit)
+        : db.prepare(`SELECT payload FROM ${table} ORDER BY last_seen_at DESC`).all();
+    return rows
       .map((row) => parseRow(row))
       .filter((d): d is IssueRecord => d !== null);
   }
@@ -196,8 +212,8 @@ export function createSqliteStore(options: SqliteStoreOptions): IssueStore & { c
       return counts;
     },
 
-    async listAll(limit = 500) {
-      return loadAll(limit);
+    async listAll(limit = 500, options) {
+      return loadAll(limit, options?.statuses);
     },
 
     async pruneExpired(now) {

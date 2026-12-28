@@ -533,12 +533,13 @@ export function createMongoStore(options: MongoStoreOptions): IssueStore {
       return counts;
     },
 
-    async listAll(limit = 500) {
-      const raw = await (await col())
-        .find({})
-        .sort({ lastSeenAt: -1 })
-        .limit(limit)
-        .toArray();
+    async listAll(limit = 500, options) {
+      const filter: Record<string, unknown> = {};
+      if (options?.statuses && options.statuses.length > 0) {
+        filter.status = { $in: options.statuses };
+      }
+      const cursor = (await col()).find(filter).sort({ lastSeenAt: -1 });
+      const raw = limit > 0 ? await cursor.limit(limit).toArray() : await cursor.toArray();
       return raw.map(fromMongoDoc);
     },
 

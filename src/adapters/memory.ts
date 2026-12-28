@@ -204,11 +204,12 @@ export function createMemoryStore(): IssueStore {
       return counts;
     },
 
-    async listAll(limit = 500) {
-      return [...docs.values()]
-        .sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt))
-        .slice(0, limit)
-        .map(clone);
+    async listAll(limit = 500, options) {
+      const statusSet = options?.statuses?.length ? new Set(options.statuses) : null;
+      const sorted = [...docs.values()]
+        .filter((d) => !statusSet || statusSet.has(d.status))
+        .sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt));
+      return (limit > 0 ? sorted.slice(0, limit) : sorted).map(clone);
     },
 
     async pruneExpired(now) {

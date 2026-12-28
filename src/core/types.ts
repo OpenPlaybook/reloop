@@ -416,7 +416,7 @@ export interface IssueStore {
   countUnresolvedByKind(): Promise<Record<IssueKind, number>>;
   countUnresolvedMetaByScope(): Promise<Record<MetaScope, number>>;
   countUnresolvedByDomain(): Promise<Record<string, number>>;
-  listAll(limit?: number): Promise<IssueRecord[]>;
+  listAll(limit?: number, options?: { statuses?: IssueStatus[] }): Promise<IssueRecord[]>;
   pruneExpired(now: Date): Promise<number>;
 }
 

@@ -475,3 +475,63 @@ test("reloop sqlite store persists & prunes expired records", async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("reloop summary and markDeployed do not truncate unresolved issues past 500 newer closed docs", async () => {
+  for (const kind of ["memory", "sqlite"] as const) {
+    const dir = kind === "sqlite" ? mkdtempSync(join(tmpdir(), "reloop-cap-")) : null;
+    const store =
+      kind === "memory"
+        ? createMemoryStore()
+        : createSqliteStore({ filename: join(dir!, "issues.db"), pruneIntervalMs: 0 });
+    try {
+      const reloop = makeReloop(store, () => "rev-2");
+      const oldDate = new Date(Date.now() - 90 * 86_400_000);
+      const oldIssue = await reloop.reportStrict({
+        kind: "runtime_bug",
+        domain: "billing",
+        area: "api",
+        code: "billing.api.old_unresolved",
+        title: "Old unresolved issue",
+        createdAt: oldDate,
+      });
+      assert.ok(oldIssue.id);
+      await reloop.update(
+        oldIssue.id,
+        { status: "triaged", fixCommit: "deadbeef1234" },
+        { actor: "agent:test", actorType: "agent" },
+      );
+
+      for (let i = 0; i < 505; i += 1) {
+        const res = await reloop.reportStrict({
+          kind: "runtime_bug",
+          domain: "platform",
+          area: "telemetry",
+          code: `platform.telemetry.closed_${i}`,
+          title: `Closed ${i}`,
+          createdAt: new Date(Date.now() - 1000 + i),
+        });
+        await reloop.update(
+          res.id,
+          { status: i % 2 === 0 ? "resolved" : "ignored" },
+          { actor: "agent:test", actorType: "agent" },
+        );
+      }
+
+      const sum = await reloop.summary();
+      assert.equal(sum.assignmentCounts.fixedPendingDeploy, 1);
+      assert.equal(sum.topRecent.some((x) => x.id === oldIssue.id), true);
+      assert.equal(sum.subtractionSignals.staleOpen.some((x) => x.id === oldIssue.id), true);
+      assert.equal(sum.subtractionSignals.unusedDomains.includes("billing"), false);
+
+      const deployRes = await reloop.markDeployed(
+        { revision: "rev-2", commits: ["deadbeef1234"] },
+        { actor: "ci:deploy", actorType: "system" },
+      );
+      assert.deepEqual(deployRes.resolved.map((r) => r.id), [oldIssue.id]);
+      assert.equal((await reloop.getById(oldIssue.id))?.status, "resolved");
+    } finally {
+      if ("close" in store && typeof store.close === "function") store.close();
+      if (dir) rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});

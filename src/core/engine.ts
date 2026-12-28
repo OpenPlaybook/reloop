@@ -606,11 +606,12 @@ export function createReloop<
   }
 
   async function summary(): Promise<ReloopSummaryPayload> {
-    const [currentRevision, byKind, metaUnresolved, byDomain, allDocs] = await Promise.all([
+    const [currentRevision, byKind, metaUnresolved, byDomain, unresolvedDocs, recentDocs] = await Promise.all([
       resolveCurrentRevision(),
       store.countUnresolvedByKind(),
       store.countUnresolvedMetaByScope(),
       store.countUnresolvedByDomain(),
+      store.listAll(0, { statuses: ["open", "triaged"] }),
       store.listAll(500),
     ]);
 
@@ -619,9 +620,7 @@ export function createReloop<
       if (k !== "meta_feedback") unresolvedTotal += byKind[k] ?? 0;
     }
 
-    const businessUnresolved = allDocs.filter(
-      (d) => d.kind !== "meta_feedback" && (d.status === "open" || d.status === "triaged"),
-    );
+    const businessUnresolved = unresolvedDocs.filter((d) => d.kind !== "meta_feedback");
     const assignmentCounts = {
       unassignedOpen: 0,
       unassignedTriaged: 0,
@@ -653,7 +652,7 @@ export function createReloop<
     const staleCutoffMs = nowMs - retention.staleOpenDays * MS_PER_DAY;
     const recentNoiseCutoffMs = nowMs - 7 * MS_PER_DAY;
 
-    const noisyIgnored = allDocs
+    const noisyIgnored = recentDocs
       .filter(
         (d) =>
           d.kind !== "meta_feedback" &&
@@ -665,8 +664,8 @@ export function createReloop<
       .slice(0, 5)
       .map(toSummaryEntry);
 
-    const frequentlyTruncated = allDocs
-      .filter((d) => d.truncatedSampleCount >= 2 && (d.status === "open" || d.status === "triaged"))
+    const frequentlyTruncated = unresolvedDocs
+      .filter((d) => d.truncatedSampleCount >= 2)
       .sort((a, b) => b.truncatedSampleCount - a.truncatedSampleCount)
       .slice(0, 5)
       .map(toSummaryEntry);
@@ -677,8 +676,16 @@ export function createReloop<
       .slice(0, 5)
       .map(toSummaryEntry);
 
-    const seenDomains = new Set(allDocs.map((d) => d.domain));
-    const seenAreas = new Set(allDocs.map((d) => d.area));
+    const seenDomains = new Set<string>();
+    const seenAreas = new Set<string>();
+    for (const d of unresolvedDocs) {
+      seenDomains.add(d.domain);
+      seenAreas.add(d.area);
+    }
+    for (const d of recentDocs) {
+      seenDomains.add(d.domain);
+      seenAreas.add(d.area);
+    }
     const unusedDomains = domainKeys.filter((d) => !seenDomains.has(d));
     const unusedAreas = areaKeys.filter((a) => !seenAreas.has(a));
 
@@ -741,8 +748,7 @@ export function createReloop<
       }
     }
 
-    const allDocs = await store.listAll(500);
-    const unresolved = allDocs.filter((d) => d.status === "open" || d.status === "triaged");
+    const unresolved = await store.listAll(0, { statuses: ["open", "triaged"] });
     const resolved: Array<{ id: string; fixCommit?: string }> = [];
     let skipped = 0;
 
