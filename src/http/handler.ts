@@ -205,7 +205,7 @@ export function createReloopHttpHandler<
               typeof body.severity === "string" ? body.severity : null,
               RELOOP_SEVERITIES,
             ) ?? "low",
-            source: "agent",
+            source: asEnum<IssueSource>(typeof body.source === "string" ? body.source : null, RELOOP_SOURCES) ?? "agent",
             targetCode: typeof metaObj.targetCode === "string" ? metaObj.targetCode : undefined,
             targetFingerprint:
               typeof metaObj.targetFingerprint === "string" ? metaObj.targetFingerprint : undefined,
@@ -376,12 +376,23 @@ export function createReloopHttpHandler<
               ...(typeof a.ref === "string" && a.ref.trim() ? { ref: a.ref.trim() } : {}),
             };
           }
+          if (
+            (body.fixCommit !== undefined &&
+              body.fixCommit !== null &&
+              (typeof body.fixCommit !== "string" || !body.fixCommit.trim())) ||
+            (body.resolvedRevision !== undefined &&
+              body.resolvedRevision !== null &&
+              (typeof body.resolvedRevision !== "string" || !body.resolvedRevision.trim())) ||
+            (body.resolutionNote !== undefined && typeof body.resolutionNote !== "string")
+          ) {
+            return json({ ok: false, error: "invalid_patch" }, 400);
+          }
           const claim = body.claim === true;
-          const hasCommit = typeof body.fixCommit === "string" && body.fixCommit.trim().length > 0;
-          const hasRev = typeof body.resolvedRevision === "string" && body.resolvedRevision.trim().length > 0;
+          const hasCommit = body.fixCommit === null || typeof body.fixCommit === "string";
+          const hasRev = body.resolvedRevision === null || typeof body.resolvedRevision === "string";
           const hasNote = typeof body.resolutionNote === "string";
           if (!status && assignee === undefined && !claim && !hasCommit && !hasRev && !hasNote) {
-            return json({ ok: false, error: "invalid_status" }, 400);
+            return json({ ok: false, error: "empty_patch" }, 400);
           }
 
           const updated = await options.reloop.update(
@@ -392,9 +403,18 @@ export function createReloopHttpHandler<
               ...(claim ? { claim: true } : {}),
               resolutionNote:
                 typeof body.resolutionNote === "string" ? body.resolutionNote : undefined,
-              fixCommit: typeof body.fixCommit === "string" ? body.fixCommit : undefined,
+              fixCommit:
+                body.fixCommit === null
+                  ? null
+                  : typeof body.fixCommit === "string"
+                    ? body.fixCommit
+                    : undefined,
               resolvedRevision:
-                typeof body.resolvedRevision === "string" ? body.resolvedRevision : undefined,
+                body.resolvedRevision === null
+                  ? null
+                  : typeof body.resolvedRevision === "string"
+                    ? body.resolvedRevision
+                    : undefined,
             },
             { actor, actorType: "agent" },
           );

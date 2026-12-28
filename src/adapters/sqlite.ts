@@ -161,7 +161,49 @@ export function createSqliteStore(options: SqliteStoreOptions): IssueStore & { c
     },
 
     async query(filter: StoreQueryFilter) {
-      const matched = loadAll(5000).filter((d) => matchesMemoryFilter(d, filter));
+      const clauses: string[] = [];
+      const args: Array<string | number> = [];
+      if (filter.kind) {
+        clauses.push("kind = ?");
+        args.push(filter.kind);
+      }
+      if (filter.domain) {
+        clauses.push("domain = ?");
+        args.push(filter.domain);
+      }
+      if (filter.area) {
+        clauses.push("area = ?");
+        args.push(filter.area);
+      }
+      if (filter.code) {
+        clauses.push("code = ?");
+        args.push(filter.code);
+      }
+      if (filter.fingerprint) {
+        clauses.push("fingerprint = ?");
+        args.push(filter.fingerprint);
+      }
+      if (filter.metaScope) {
+        clauses.push("meta_scope = ?");
+        args.push(filter.metaScope);
+      }
+      if (filter.status === "unresolved") {
+        clauses.push("status IN ('open', 'triaged')");
+      } else if (filter.status && filter.status !== "all") {
+        clauses.push("status = ?");
+        args.push(filter.status);
+      }
+      if (filter.since) {
+        clauses.push("last_seen_at >= ?");
+        args.push(filter.since.toISOString());
+      }
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+      const rows = db
+        .prepare(`SELECT payload FROM ${table} ${where} ORDER BY last_seen_at DESC`)
+        .all(...args);
+      const matched = rows
+        .map((row) => parseRow(row))
+        .filter((d): d is IssueRecord => d !== null && matchesMemoryFilter(d, filter));
       matched.sort((a, b) => {
         if (filter.sort === "count") {
           const diff = b.occurrenceCount - a.occurrenceCount;
@@ -183,9 +225,12 @@ export function createSqliteStore(options: SqliteStoreOptions): IssueStore & { c
         user_feedback: 0,
         meta_feedback: 0,
       };
-      for (const doc of loadAll(5000)) {
-        if (doc.status === "open" || doc.status === "triaged") {
-          if (RELOOP_KINDS.includes(doc.kind)) counts[doc.kind] += 1;
+      const rows = db
+        .prepare(`SELECT kind, COUNT(*) AS cnt FROM ${table} WHERE status IN ('open', 'triaged') GROUP BY kind`)
+        .all() as Array<{ kind?: string; cnt?: number }>;
+      for (const row of rows) {
+        if (row.kind && RELOOP_KINDS.includes(row.kind as IssueKind)) {
+          counts[row.kind as IssueKind] = Number(row.cnt ?? 0);
         }
       }
       return counts;
@@ -193,21 +238,27 @@ export function createSqliteStore(options: SqliteStoreOptions): IssueStore & { c
 
     async countUnresolvedMetaByScope() {
       const counts: Record<MetaScope, number> = { host: 0, sdk: 0 };
-      for (const doc of loadAll(5000)) {
-        if (doc.kind === "meta_feedback" && (doc.status === "open" || doc.status === "triaged")) {
-          const scope = doc.meta?.scope ?? "host";
-          counts[scope] = (counts[scope] ?? 0) + 1;
-        }
+      const rows = db
+        .prepare(
+          `SELECT COALESCE(meta_scope, 'host') AS scope, COUNT(*) AS cnt FROM ${table} WHERE kind = 'meta_feedback' AND status IN ('open', 'triaged') GROUP BY COALESCE(meta_scope, 'host')`,
+        )
+        .all() as Array<{ scope?: string; cnt?: number }>;
+      for (const row of rows) {
+        if (row.scope === "sdk") counts.sdk = Number(row.cnt ?? 0);
+        else counts.host += Number(row.cnt ?? 0);
       }
       return counts;
     },
 
     async countUnresolvedByDomain() {
       const counts: Record<string, number> = {};
-      for (const doc of loadAll(5000)) {
-        if (doc.kind !== "meta_feedback" && (doc.status === "open" || doc.status === "triaged")) {
-          counts[doc.domain] = (counts[doc.domain] ?? 0) + 1;
-        }
+      const rows = db
+        .prepare(
+          `SELECT domain, COUNT(*) AS cnt FROM ${table} WHERE kind != 'meta_feedback' AND status IN ('open', 'triaged') GROUP BY domain`,
+        )
+        .all() as Array<{ domain?: string; cnt?: number }>;
+      for (const row of rows) {
+        if (row.domain) counts[row.domain] = Number(row.cnt ?? 0);
       }
       return counts;
     },

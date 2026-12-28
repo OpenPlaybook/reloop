@@ -446,6 +446,7 @@ export type ReloopConfig<
   retention?: Partial<ReloopRetentionPolicy>;
   policy?: Partial<ReloopPolicy>;
   limits?: Partial<ReloopLimits>;
+  extraSecretParams?: string[];
   redact?: (metadata: Record<string, unknown>) => Record<string, unknown>;
   drilldownHints?: Record<string, string>;
   onError?: (error: unknown, context: { code: string; domain: string; kind: IssueKind }) => void;

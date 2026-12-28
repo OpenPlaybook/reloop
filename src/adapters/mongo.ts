@@ -275,8 +275,9 @@ function buildMongoQuery(filter: StoreQueryFilter): Record<string, unknown> {
 
   if (filter.refs) {
     for (const [k, v] of Object.entries(filter.refs)) {
-      if (!/^[a-zA-Z0-9_-]+$/.test(k)) continue;
-      query[`samples.refs.${k}`] = v;
+      const key = k.trim();
+      if (!key || /^(__proto__|constructor|prototype|\$)|\./.test(key) || key.includes("\0")) continue;
+      query[`samples.refs.${key}`] = v;
     }
   }
 

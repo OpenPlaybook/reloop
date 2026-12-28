@@ -1,9 +1,11 @@
 import { computeExpiresAt, resolveRetentionPolicy } from "./retention.js";
-import { clipString, sanitizeMetadata } from "./sanitize.js";
+import { clipString, sanitizeMetadata, type RedactSecretsOptions } from "./sanitize.js";
 import {
   META_ACTIONS,
   META_SCOPES,
   RELOOP_KINDS,
+  RELOOP_SEVERITIES,
+  RELOOP_SOURCES,
   RELOOP_STATUSES,
   ReloopError,
   type IssueActor,
@@ -79,26 +81,59 @@ function toSummaryEntry(record: IssueRecord): ReloopSummaryEntry {
 }
 
 const UNSAFE_MAP_KEY_RE = /^(__proto__|constructor|prototype|\$)|\./;
+const DUPLICATE_KEY_MSG_RE = /E11000|SQLITE_CONSTRAINT|UNIQUE constraint failed|duplicate[_ ]fingerprint|duplicate key/i;
+
+function isDuplicateKeyError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as {
+    code?: unknown;
+    errcode?: unknown;
+    errstr?: unknown;
+    message?: unknown;
+    cause?: unknown;
+  };
+  if (
+    err.code === 11000 ||
+    err.code === "11000" ||
+    err.code === "SQLITE_CONSTRAINT" ||
+    err.code === "SQLITE_CONSTRAINT_UNIQUE" ||
+    err.errcode === 1555 ||
+    err.errcode === 2067
+  ) {
+    return true;
+  }
+  if (typeof err.errstr === "string" && err.errstr.toUpperCase().includes("SQLITE_CONSTRAINT")) {
+    return true;
+  }
+  if (typeof err.message === "string" && DUPLICATE_KEY_MSG_RE.test(err.message)) {
+    return true;
+  }
+  return err.cause ? isDuplicateKeyError(err.cause) : false;
+}
 
 function normalizeRecordMap(
   input: Record<string, string | undefined> | undefined,
   maxValLen = 120,
+  redactOptions?: RedactSecretsOptions,
 ): Record<string, string> | undefined {
   if (!input || typeof input !== "object") return undefined;
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(input)) {
     const key = k.trim();
     if (!key || !v || UNSAFE_MAP_KEY_RE.test(key)) continue;
-    const val = clipString(v, maxValLen).value;
+    const val = clipString(v, maxValLen, redactOptions).value;
     if (val) out[key] = val;
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function normalizeActor(actor: IssueActor | undefined): IssueActor | undefined {
+function normalizeActor(
+  actor: IssueActor | undefined,
+  redactOptions?: RedactSecretsOptions,
+): IssueActor | undefined {
   if (!actor) return undefined;
-  const id = clipString(actor.id, 120).value;
-  const label = clipString(actor.label, 120).value;
+  const id = clipString(actor.id, 120, redactOptions).value;
+  const label = clipString(actor.label, 120, redactOptions).value;
   if (!id && !label) return undefined;
   return {
     ...(id ? { id } : {}),
@@ -115,6 +150,7 @@ function buildDefaultFingerprint(parts: {
   return clipString(
     `${parts.domain}:${parts.area.trim()}:${parts.kind}:${parts.code.trim()}`,
     240,
+    { redact: false },
   ).value;
 }
 
@@ -126,7 +162,7 @@ function buildMetaFingerprint(input: {
 }): string {
   const target = (input.targetCode?.trim() || "general").replace(/[^a-zA-Z0-9._:-]/g, "_");
   const field = (input.fieldKey?.trim() || "default").replace(/[^a-zA-Z0-9._:-]/g, "_");
-  return clipString(`meta:${input.scope}:${target}:${input.action}:${field}`, 240).value;
+  return clipString(`meta:${input.scope}:${target}:${input.action}:${field}`, 240, { redact: false }).value;
 }
 
 export function createReloop<
@@ -146,6 +182,9 @@ export function createReloop<
   const defaultDomain = config.defaultDomain ?? domainKeys[0];
   const defaultMetaArea = config.defaultMetaArea ?? areaKeys[0];
   const drilldownHints = { ...(config.drilldownHints ?? {}) };
+  const redactOptions: RedactSecretsOptions | undefined = config.extraSecretParams?.length
+    ? { extraSecretParams: config.extraSecretParams }
+    : undefined;
 
   async function resolveCurrentRevision(): Promise<string | null> {
     if (!config.getRevision) return null;
@@ -163,30 +202,50 @@ export function createReloop<
     return {
       scope: meta.scope,
       action: meta.action,
-      ...(meta.targetCode?.trim() ? { targetCode: clipString(meta.targetCode, 160).value } : {}),
+      ...(meta.targetCode?.trim() ? { targetCode: clipString(meta.targetCode, 160, { redact: false }).value } : {}),
       ...(meta.targetFingerprint?.trim()
-        ? { targetFingerprint: clipString(meta.targetFingerprint, 240).value }
+        ? { targetFingerprint: clipString(meta.targetFingerprint, 240, { redact: false }).value }
         : {}),
       ...(meta.targetIssueId?.trim()
-        ? { targetIssueId: clipString(meta.targetIssueId, 120).value }
+        ? { targetIssueId: clipString(meta.targetIssueId, 120, { redact: false }).value }
         : {}),
-      ...(meta.fieldKey?.trim() ? { fieldKey: clipString(meta.fieldKey, 120).value } : {}),
-      ...(meta.suggestion?.trim() ? { suggestion: clipString(meta.suggestion, 1000).value } : {}),
+      ...(meta.fieldKey?.trim() ? { fieldKey: clipString(meta.fieldKey, 120, { redact: false }).value } : {}),
+      ...(meta.suggestion?.trim() ? { suggestion: clipString(meta.suggestion, 1000, redactOptions).value } : {}),
     };
   }
 
   async function reportStrict(
     input: ReloopReportInput<TDomain, TArea, TRefKey>,
   ): Promise<{ id: string; fingerprint: string; created: boolean; reopened: boolean }> {
+    if (!(RELOOP_KINDS as readonly string[]).includes(input.kind)) {
+      throw new ReloopError("invalid_kind", 400);
+    }
+    if (input.severity !== undefined && !(RELOOP_SEVERITIES as readonly string[]).includes(input.severity)) {
+      throw new ReloopError("invalid_severity", 400);
+    }
+    if (input.source !== undefined && !(RELOOP_SOURCES as readonly string[]).includes(input.source)) {
+      throw new ReloopError("invalid_source", 400);
+    }
+    if (input.meta !== undefined) {
+      if (
+        !input.meta ||
+        typeof input.meta !== "object" ||
+        !(META_SCOPES as readonly string[]).includes(input.meta.scope) ||
+        !(META_ACTIONS as readonly string[]).includes(input.meta.action)
+      ) {
+        throw new ReloopError("invalid_meta_scope_or_action", 400);
+      }
+    }
+
     const now = input.createdAt ?? new Date();
     const nowIso = now.toISOString();
-    const area = (clipString(input.area || "general", 80).value || "general") as TArea;
-    const code = clipString(input.code || "unknown", 160).value;
-    const title = clipString(input.title, 160).value;
+    const area = (clipString(input.area || "general", 80, { redact: false }).value || "general") as TArea;
+    const code = clipString(input.code || "unknown", 160, { redact: false }).value;
+    const title = clipString(input.title, 160, redactOptions).value;
     if (!title) {
       throw new ReloopError("issue_title_required", 400);
     }
-    const summary = clipString(input.summary || title, 1000).value;
+    const summary = clipString(input.summary || title, 1000, redactOptions).value;
     const severity = input.severity ?? "medium";
     const source: IssueSource =
       input.source ?? (input.kind === "user_feedback" ? "user" : input.kind === "meta_feedback" ? "agent" : "runtime");
@@ -194,15 +253,16 @@ export function createReloop<
       input.fingerprint?.trim() ||
         buildDefaultFingerprint({ domain: input.domain, area, kind: input.kind, code }),
       240,
+      { redact: false },
     ).value;
-    const eventKey = input.eventKey?.trim() ? clipString(input.eventKey, 200).value : "";
-    const actor = normalizeActor(input.actor);
+    const eventKey = input.eventKey?.trim() ? clipString(input.eventKey, 200, { redact: false }).value : "";
+    const actor = normalizeActor(input.actor, redactOptions);
     const actorId = actor?.id ?? "";
-    const refs = normalizeRecordMap(input.refs);
-    const refLabels = normalizeRecordMap(input.refLabels);
-    const cleanedMeta = sanitizeMetadata(input.metadata, limits, config.redact);
+    const refs = normalizeRecordMap(input.refs, 120, redactOptions);
+    const refLabels = normalizeRecordMap(input.refLabels, 120, redactOptions);
+    const cleanedMeta = sanitizeMetadata(input.metadata, limits, config.redact, redactOptions);
     const incomingRevision =
-      clipString(input.appRevision ?? (await resolveCurrentRevision()) ?? "", 80).value || undefined;
+      clipString(input.appRevision ?? (await resolveCurrentRevision()) ?? "", 80, { redact: false }).value || undefined;
     const meta = normalizeMeta(input.meta);
 
     const sample: IssueSample = {
@@ -216,37 +276,43 @@ export function createReloop<
       ...(cleanedMeta.truncated ? { truncated: true } : {}),
     };
 
-    const existing = await store.findByFingerprint(fingerprint);
+    let existing = await store.findByFingerprint(fingerprint);
     if (!existing) {
       const actorIds = actorId ? [actorId] : [];
-      const created = await store.create({
-        fingerprint,
-        kind: input.kind,
-        source,
-        domain: input.domain,
-        area,
-        code,
-        title,
-        summary,
-        severity,
-        status: "open",
-        assignee: null,
-        resolutionNote: "",
-        preFixRevisions: [],
-        resolvedAt: null,
-        expiresAt: null,
-        occurrenceCount: 1,
-        actorIds,
-        affectedActorCount: actorIds.length,
-        truncatedSampleCount: cleanedMeta.truncated ? 1 : 0,
-        firstSeenAt: nowIso,
-        lastSeenAt: nowIso,
-        samples: [sample],
-        recentEventKeys: eventKey ? [eventKey] : [],
-        triageLog: [],
-        ...(meta ? { meta } : {}),
-      });
-      return { id: created.id, fingerprint, created: true, reopened: false };
+      try {
+        const created = await store.create({
+          fingerprint,
+          kind: input.kind,
+          source,
+          domain: input.domain,
+          area,
+          code,
+          title,
+          summary,
+          severity,
+          status: "open",
+          assignee: null,
+          resolutionNote: "",
+          preFixRevisions: [],
+          resolvedAt: null,
+          expiresAt: null,
+          occurrenceCount: 1,
+          actorIds,
+          affectedActorCount: actorIds.length,
+          truncatedSampleCount: cleanedMeta.truncated ? 1 : 0,
+          firstSeenAt: nowIso,
+          lastSeenAt: nowIso,
+          samples: [sample],
+          recentEventKeys: eventKey ? [eventKey] : [],
+          triageLog: [],
+          ...(meta ? { meta } : {}),
+        });
+        return { id: created.id, fingerprint, created: true, reopened: false };
+      } catch (err) {
+        if (!isDuplicateKeyError(err)) throw err;
+        existing = await store.findByFingerprint(fingerprint);
+        if (!existing) throw err;
+      }
     }
 
     if (eventKey && existing.recentEventKeys.includes(eventKey)) {
@@ -322,7 +388,7 @@ export function createReloop<
         ...(nextAssignee !== undefined ? { assignee: nextAssignee } : {}),
         ...(nextResolvedAt !== undefined ? { resolvedAt: nextResolvedAt } : {}),
         ...(nextExpiresAt !== undefined ? { expiresAt: nextExpiresAt } : {}),
-        ...(clearResolutionFields ? { fixCommit: null, resolvedRevision: null } : {}),
+        ...(clearResolutionFields ? { fixCommit: null, resolvedRevision: null, resolutionNote: "" } : {}),
         pushSample: sample,
         maxSamples: limits.maxSamples,
         ...(eventKey ? { pushEventKey: eventKey, maxEventKeys: limits.maxEventKeys } : {}),
@@ -348,6 +414,18 @@ export function createReloop<
   async function reportMeta(
     input: ReloopMetaInput<TDomain, TArea, TRefKey>,
   ): Promise<{ id: string; fingerprint: string; created: boolean; reopened: boolean }> {
+    if (
+      !(META_SCOPES as readonly string[]).includes(input.scope) ||
+      !(META_ACTIONS as readonly string[]).includes(input.action)
+    ) {
+      throw new ReloopError("invalid_meta_scope_or_action", 400);
+    }
+    if (input.severity !== undefined && !(RELOOP_SEVERITIES as readonly string[]).includes(input.severity)) {
+      throw new ReloopError("invalid_severity", 400);
+    }
+    if (input.source !== undefined && !(RELOOP_SOURCES as readonly string[]).includes(input.source)) {
+      throw new ReloopError("invalid_source", 400);
+    }
     const scope = input.scope;
     const action = input.action;
     const fingerprint =
@@ -498,10 +576,20 @@ export function createReloop<
         ? existing.resolvedAt
         : nowIso
       : null;
-    const resolvedRevision = patch.resolvedRevision?.trim() || undefined;
-    const fixCommit = patch.fixCommit?.trim() || undefined;
+    const resolvedRevision =
+      patch.resolvedRevision === null
+        ? null
+        : patch.resolvedRevision !== undefined
+          ? patch.resolvedRevision.trim() || null
+          : undefined;
+    const fixCommit =
+      patch.fixCommit === null
+        ? null
+        : patch.fixCommit !== undefined
+          ? patch.fixCommit.trim() || null
+          : undefined;
     const resolutionNote =
-      patch.resolutionNote !== undefined ? clipString(patch.resolutionNote, 500).value : undefined;
+      patch.resolutionNote !== undefined ? clipString(patch.resolutionNote, 500, redactOptions).value : undefined;
 
     let nextAssignee: IssueAssignee | null | undefined;
     let actionName = nextStatus === existing.status ? "note" : "status_change";
@@ -596,8 +684,8 @@ export function createReloop<
       resolvedAt,
       expiresAt,
       ...(resolutionNote !== undefined ? { resolutionNote } : {}),
-      ...(fixCommit ? { fixCommit } : {}),
-      ...(resolvedRevision ? { resolvedRevision } : {}),
+      ...(fixCommit !== undefined ? { fixCommit } : {}),
+      ...(resolvedRevision !== undefined ? { resolvedRevision } : {}),
       ...(preFixRevisions ? { preFixRevisions } : {}),
       pushTriageEntry: logEntry,
       maxTriageLog: limits.maxTriageLog,
@@ -612,7 +700,7 @@ export function createReloop<
       store.countUnresolvedMetaByScope(),
       store.countUnresolvedByDomain(),
       store.listAll(0, { statuses: ["open", "triaged"] }),
-      store.listAll(500),
+      store.listAll(0),
     ]);
 
     let unresolvedTotal = 0;
@@ -730,7 +818,7 @@ export function createReloop<
     input: ReloopMarkDeployedInput,
     ctx: ReloopUpdateContext,
   ): Promise<ReloopMarkDeployedResult> {
-    const revision = clipString(input.revision, 80).value;
+    const revision = clipString(input.revision, 80, { redact: false }).value;
     if (!revision) {
       throw new ReloopError("invalid_revision", 400);
     }
@@ -744,7 +832,13 @@ export function createReloop<
       for (const [id, sha] of Object.entries(input.fixes)) {
         const cleanId = id.trim();
         const cleanSha = typeof sha === "string" ? sha.trim().toLowerCase() : "";
-        if (cleanId && cleanSha) fixes.set(cleanId, cleanSha);
+        if (
+          cleanId &&
+          /^[0-9a-f]{7,64}$/.test(cleanSha) &&
+          commits.some((c) => c === cleanSha || c.startsWith(cleanSha) || cleanSha.startsWith(c))
+        ) {
+          fixes.set(cleanId, cleanSha);
+        }
       }
     }
 

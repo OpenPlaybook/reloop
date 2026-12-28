@@ -10,7 +10,7 @@ export const DEFAULT_RETENTION_POLICY: ReloopRetentionPolicy = {
 const MS_PER_DAY = 86_400_000;
 
 export function addDays(base: Date, days: number): Date {
-  return new Date(base.getTime() + Math.max(1, days) * MS_PER_DAY);
+  return new Date(base.getTime() + Math.max(0, days) * MS_PER_DAY);
 }
 
 export function resolveRetentionPolicy(

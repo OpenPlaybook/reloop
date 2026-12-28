@@ -36,27 +36,47 @@ export function loadRepoManifest(startDir = process.cwd()): {
   }
 }
 
+function isValidProjectConfig(entry: unknown): entry is ReloopProjectConfig {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+  const e = entry as Record<string, unknown>;
+  return (
+    typeof e.name === "string" &&
+    e.name.trim().length > 0 &&
+    typeof e.url === "string" &&
+    e.url.trim().length > 0 &&
+    typeof e.secret === "string" &&
+    e.secret.trim().length > 0
+  );
+}
+
 export function loadGlobalProjects(): ReloopProjectConfig[] {
   const configPath = process.env.RELOOP_CONFIG?.trim() || GLOBAL_CONFIG_PATH;
   if (!existsSync(configPath)) return [];
   const raw = JSON.parse(readFileSync(configPath, "utf8")) as unknown;
   if (Array.isArray(raw)) {
-    return raw.filter(
-      (p): p is ReloopProjectConfig =>
-        Boolean(p && typeof p === "object" && (p as ReloopProjectConfig).name && (p as ReloopProjectConfig).url),
-    );
+    return raw.filter(isValidProjectConfig);
   }
   if (raw && typeof raw === "object") {
-    const obj = raw as { projects?: ReloopProjectConfig[] } & Record<string, unknown>;
+    const obj = raw as { projects?: unknown[] } & Record<string, unknown>;
     if (Array.isArray(obj.projects)) {
-      return obj.projects;
+      return obj.projects.filter(isValidProjectConfig);
     }
     const list: ReloopProjectConfig[] = [];
     for (const [name, entry] of Object.entries(obj)) {
       if (entry && typeof entry === "object" && "url" in entry) {
-        const e = entry as { url?: string; secret?: string; repoPath?: string };
-        if (typeof e.url === "string" && typeof e.secret === "string") {
-          list.push({ name, url: e.url, secret: e.secret, repoPath: e.repoPath });
+        const e = entry as { url?: unknown; secret?: unknown; repoPath?: unknown };
+        if (
+          typeof e.url === "string" &&
+          e.url.trim() &&
+          typeof e.secret === "string" &&
+          e.secret.trim()
+        ) {
+          list.push({
+            name,
+            url: e.url,
+            secret: e.secret,
+            ...(typeof e.repoPath === "string" ? { repoPath: e.repoPath } : {}),
+          });
         }
       }
     }
@@ -70,6 +90,14 @@ export function resolveTargetProjects(options: {
   all?: boolean;
   cwd?: string;
 }): ReloopProjectConfig[] {
+  if (!options.all && !options.projectName) {
+    const envUrl = process.env.RELOOP_URL?.trim();
+    const envSecret = process.env.RELOOP_SECRET?.trim();
+    if (envUrl && envSecret) {
+      return [{ name: process.env.RELOOP_PROJECT?.trim() || "env", url: envUrl, secret: envSecret }];
+    }
+  }
+
   const projects = loadGlobalProjects();
   if (options.all) {
     if (projects.length === 0) {
@@ -84,12 +112,6 @@ export function resolveTargetProjects(options: {
       throw new Error(`Project "${options.projectName}" not found in ~/.config/reloop/projects.json`);
     }
     return [match];
-  }
-
-  const envUrl = process.env.RELOOP_URL?.trim();
-  const envSecret = process.env.RELOOP_SECRET?.trim();
-  if (envUrl && envSecret) {
-    return [{ name: process.env.RELOOP_PROJECT?.trim() || "env", url: envUrl, secret: envSecret }];
   }
 
   const repo = loadRepoManifest(options.cwd);

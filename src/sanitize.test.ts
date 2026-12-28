@@ -36,7 +36,7 @@ const GOLDEN_REDACTION_VECTORS: GoldenVector[] = [
   },
   {
     name: "URL query secret params on absolute URLs and relative paths",
-    input: "GET /api/auth?token=abc&_state=xyz and /cb?_rdfz_t=t1&Signature=sig and https://oss.example.com/a.pdf?OSSAccessKeyId=LTAI1234567890ab&SecurityToken=st&access_token=at&api_key=ak&key=k1&secret=s1&password=p1&signature=sg",
+    input: "GET /api/auth?token=abc&_state=xyz and /cb?sig=t1&Signature=sig and https://oss.example.com/a.pdf?OSSAccessKeyId=LTAI1234567890ab&SecurityToken=st&access_token=at&api_key=ak&key=k1&secret=s1&password=p1&signature=sg",
     expected: "GET /api/auth?[redacted] and /cb?[redacted] and https://oss.example.com/a.pdf?[redacted]",
   },
   {
@@ -46,7 +46,7 @@ const GOLDEN_REDACTION_VECTORS: GoldenVector[] = [
   },
   {
     name: "emails",
-    input: "notify teacher@rdfz.cn or phil.test+ci@mail.example.com",
+    input: "notify teacher@example.edu or phil.test+ci@mail.example.com",
     expected: "notify [redacted] or [redacted]",
   },
 ];
@@ -59,8 +59,8 @@ const NEGATIVE_PRESERVATION_VECTORS: GoldenVector[] = [
   },
   {
     name: "file paths and pnpm package versions",
-    input: "/srv/rdfz-specs/prompts/grading/choice.md node_modules/.pnpm/next@16.0.1/node_modules/next/index.js",
-    expected: "/srv/rdfz-specs/prompts/grading/choice.md node_modules/.pnpm/next@16.0.1/node_modules/next/index.js",
+    input: "/srv/app-specs/prompts/grading/choice.md node_modules/.pnpm/next@16.0.1/node_modules/next/index.js",
+    expected: "/srv/app-specs/prompts/grading/choice.md node_modules/.pnpm/next@16.0.1/node_modules/next/index.js",
   },
   {
     name: "HTTP status codes, non-secret query params, and normal prose",
@@ -93,7 +93,7 @@ test("reloop sanitize: clipString and sanitizeMetadata apply redaction and keep 
 
   const meta = sanitizeMetadata(
     {
-      detail: "postgres://u:p@db/app failed for teacher@rdfz.cn",
+      detail: "postgres://u:p@db/app failed for teacher@example.edu",
       playId: "676f1234abcd567890123456",
       apiKey: "should-drop-key",
     },
@@ -112,6 +112,20 @@ test("reloop sanitize: clipString and sanitizeMetadata apply redaction and keep 
     detail: "[redacted] failed for [redacted]",
     playId: "676f1234abcd567890123456",
   });
+});
+
+test("reloop sanitize: extraSecretParams redacts custom URL and KV params without touching unrelated params", () => {
+  const input =
+    "GET /cb?_custom_tok=sec123&page=2 and /ok?page=2&sort=asc; _custom_tok=kv_val _custom_tok=\"quoted\" other_tok=keep_me";
+  assert.equal(
+    redactSecrets(input, { extraSecretParams: ["_custom_tok"] }),
+    'GET /cb?[redacted] and /ok?page=2&sort=asc; _custom_tok=[redacted] _custom_tok="[redacted]" other_tok=keep_me',
+  );
+  // Regex metacharacters in extraSecretParams are safely escaped
+  assert.equal(
+    redactSecrets("GET /x?a+b=1&c=2 a+b=secret axb=keep", { extraSecretParams: ["a+b"] }),
+    "GET /x?[redacted] a+b=[redacted] axb=keep",
+  );
 });
 
 test("reloop sanitize: ReDoS guard completes quickly on pathological inputs", () => {

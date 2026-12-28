@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { extractFixTrailersFromLog } from "../core/trailers.js";
 import {
   RELOOP_ACTOR_HEADER,
   RELOOP_SIG_HEADER,
@@ -16,33 +17,7 @@ type ParsedArgs = {
 
 const BOOLEAN_FLAGS = new Set(["all", "schema", "claim", "push", "deploy", "dry-run", "force", "help", "h"]);
 const OBJECT_ID_RE = /^[0-9a-f]{24}$/i;
-const FIX_TRAILER_LINE_RE = /^\s*Reloop-Fixes\s*:\s*(.+)$/gim;
-const FIX_ID_TOKEN_RE = /\b(?:[0-9a-f]{24}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/gi;
-
-/** Parse `git log --format=%H%x1f%B%x1e` output (newest-first); latest commit wins per ID. */
-export function extractFixTrailersFromLog(raw: string): Map<string, string> {
-  const map = new Map<string, string>();
-  for (const record of raw.split("\x1e")) {
-    const trimmed = record.trim();
-    if (!trimmed) continue;
-    const sep = trimmed.indexOf("\x1f");
-    if (sep === -1) continue;
-    const sha = trimmed.slice(0, sep).trim().toLowerCase();
-    const body = trimmed.slice(sep + 1);
-    if (!/^[0-9a-f]{7,64}$/.test(sha)) continue;
-    FIX_TRAILER_LINE_RE.lastIndex = 0;
-    let lineMatch: RegExpExecArray | null;
-    while ((lineMatch = FIX_TRAILER_LINE_RE.exec(body)) !== null) {
-      FIX_ID_TOKEN_RE.lastIndex = 0;
-      let idMatch: RegExpExecArray | null;
-      while ((idMatch = FIX_ID_TOKEN_RE.exec(lineMatch[1]!)) !== null) {
-        const id = idMatch[0].toLowerCase();
-        if (!map.has(id)) map.set(id, sha);
-      }
-    }
-  }
-  return map;
-}
+let stdoutErrorHandled = false;
 
 function runGit(args: string[]): string {
   return execFileSync("git", args, {
@@ -95,14 +70,13 @@ function parseArgs(argv: string[]): ParsedArgs {
         continue;
       }
       const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith("--")) {
-        const arr = flags.get(key) ?? [];
-        arr.push(next);
-        flags.set(key, arr);
-        i += 1;
-      } else {
-        booleans.add(key);
+      if (next === undefined || next.startsWith("--") || next === "-h") {
+        throw new Error(`Flag --${key} requires a value.`);
       }
+      const arr = flags.get(key) ?? [];
+      arr.push(next);
+      flags.set(key, arr);
+      i += 1;
       continue;
     }
     if (token === "-h") {
@@ -224,7 +198,8 @@ Usage:
              [--claim] [--commit <sha>] [--rev <sha>] [--note <text>]
              [--project <name>]
   reloop meta --scope <host|sdk> --action <action> --title <t> [--summary <s>]
-              [--target <code|issueId>] [--field <name>] [--domain <d>] [--area <a>]
+              [--target <code|issueId>] [--target-fingerprint <fp>] [--field <name>]
+              [--suggestion <text>] [--domain <d>] [--area <a>]
               [--severity <low|medium|high>] [--project <name>]
   reloop sync --push [--range <base..head>] [--force] [--dry-run] [--project <name>]
   reloop sync --deploy [<rev>] [--depth <N>] [--dry-run] [--project <name>]
@@ -232,11 +207,24 @@ Usage:
 }
 
 export async function main(argv: string[]): Promise<number> {
+  if (!stdoutErrorHandled) {
+    stdoutErrorHandled = true;
+    process.stdout.on("error", (err: NodeJS.ErrnoException) => {
+      if (err?.code === "EPIPE") process.exit(0);
+      throw err;
+    });
+  }
+
   const parsed = parseArgs(argv);
   const all = parsed.booleans.has("all");
   const projectName = getFlag(parsed, "project");
 
-  if (parsed.command === "help" || parsed.booleans.has("help") || parsed.command === "--help") {
+  if (
+    parsed.command === "help" ||
+    parsed.booleans.has("help") ||
+    parsed.command === "--help" ||
+    parsed.command === "-h"
+  ) {
     printHelp();
     return 0;
   }
@@ -329,15 +317,53 @@ export async function main(argv: string[]): Promise<number> {
       return res.status >= 200 && res.status < 300 ? 0 : 1;
     }
 
+    const explicitPage = getFlag(parsed, "page");
     const results = await Promise.all(
       targets.map(async (proj) => {
         try {
-          const res = await callProject(proj, "GET", path);
-          const payload = res.data as { items?: Array<Record<string, unknown>>; total?: number };
-          const items = Array.isArray(payload?.items)
-            ? payload.items.map((item) => ({ project: proj.name, ...item }))
-            : [];
-          return { project: proj.name, status: res.status, total: payload?.total ?? items.length, items };
+          if (explicitPage) {
+            const res = await callProject(proj, "GET", path);
+            const payload = res.data as { items?: Array<Record<string, unknown>>; total?: number };
+            const items = Array.isArray(payload?.items)
+              ? payload.items.map((item) => ({ project: proj.name, ...item }))
+              : [];
+            return { project: proj.name, status: res.status, total: payload?.total ?? items.length, items };
+          }
+          const pageSizeLimit = getFlag(parsed, "limit") ?? "100";
+          const allItems: Array<Record<string, unknown>> = [];
+          let page = 1;
+          let lastStatus = 200;
+          let reportedTotal: number | undefined;
+          for (;;) {
+            const pageQs = new URLSearchParams(qs);
+            pageQs.set("page", String(page));
+            pageQs.set("limit", pageSizeLimit);
+            const res = await callProject(proj, "GET", `/issues?${pageQs.toString()}`);
+            lastStatus = res.status;
+            if (res.status < 200 || res.status >= 300) {
+              return { project: proj.name, status: res.status, total: allItems.length, items: allItems };
+            }
+            const payload = res.data as {
+              items?: Array<Record<string, unknown>>;
+              total?: number;
+              totalPages?: number;
+            };
+            if (typeof payload?.total === "number") reportedTotal = payload.total;
+            const pageItems = Array.isArray(payload?.items) ? payload.items : [];
+            for (const item of pageItems) {
+              allItems.push({ project: proj.name, ...item });
+            }
+            const totalPages =
+              typeof payload?.totalPages === "number" && payload.totalPages > 0 ? payload.totalPages : 1;
+            if (page >= totalPages || pageItems.length === 0) break;
+            page += 1;
+          }
+          return {
+            project: proj.name,
+            status: lastStatus,
+            total: reportedTotal ?? allItems.length,
+            items: allItems,
+          };
         } catch (err) {
           return { project: proj.name, status: 0, error: err instanceof Error ? err.message : String(err), items: [] };
         }
@@ -382,8 +408,8 @@ export async function main(argv: string[]): Promise<number> {
     }
     if (claim) body.claim = true;
     if (note !== undefined) body.resolutionNote = note;
-    if (commit) body.fixCommit = commit;
-    if (rev) body.resolvedRevision = rev;
+    if (commit !== undefined) body.fixCommit = commit.trim() || null;
+    if (rev !== undefined) body.resolvedRevision = rev.trim() || null;
 
     if (Object.keys(body).length === 0) {
       throw new Error("Specify at least one of --status, --assign, --claim, --commit, --rev, or --note.");
@@ -408,6 +434,10 @@ export async function main(argv: string[]): Promise<number> {
     }
     const field = getFlag(parsed, "field");
     if (field) meta.fieldKey = field;
+    const suggestion = getFlag(parsed, "suggestion");
+    if (suggestion) meta.suggestion = suggestion;
+    const targetFingerprint = getFlag(parsed, "target-fingerprint");
+    if (targetFingerprint) meta.targetFingerprint = targetFingerprint;
 
     const body: Record<string, unknown> = {
       kind: "meta_feedback",
