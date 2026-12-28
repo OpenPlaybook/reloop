@@ -1,7 +1,9 @@
 import type { ReloopLimits } from "./types.js";
 
 export type RedactSecretsOptions = {
-  extraSecretParams?: string[];
+  extraSecretParams?: readonly string[];
+  /** When true, strip ALL query strings on URLs/paths rather than only secret/extra params (default false). */
+  stripAllUrlQueries?: boolean;
 };
 
 export type ClipStringOptions = RedactSecretsOptions & {
@@ -32,7 +34,7 @@ function escapeRegExp(raw: string): string {
   return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function normalizeExtraParams(extra?: string[]): string[] {
+function normalizeExtraParams(extra?: readonly string[]): string[] {
   if (!extra || extra.length === 0) return [];
   const seen = new Set<string>();
   const out: string[] = [];
@@ -43,7 +45,7 @@ function normalizeExtraParams(extra?: string[]): string[] {
     seen.add(trimmed);
     out.push(trimmed);
   }
-  return out;
+  return out.sort((a, b) => b.length - a.length);
 }
 
 function replaceKvMatch(
@@ -83,7 +85,7 @@ export function redactSecrets(raw: string, options?: RedactSecretsOptions): stri
   const extraKvRe =
     escapedExtra.length > 0
       ? new RegExp(
-          `(?<![A-Za-z0-9_])(${escapedExtra.join("|")})(["']?\\s*[:=]\\s*)(?:"([^"\\r\\n]+)"|'([^'\\r\\n]+)'|(\\[(?:redacted|REDACTED)\\]|[^\\s"'&,;)}\\]]+))`,
+          `(?<![A-Za-z0-9_])(${escapedExtra.join("|")})(["']?\\s*[:=]\\s*)(?:"([^"\\r\\n]+)"|'([^'\\r\\n]+)'|(\\[(?:redacted|REDACTED)\\]|[^\\s"'&,;#)}\\]]+))`,
           "gi",
         )
       : null;
@@ -91,7 +93,9 @@ export function redactSecrets(raw: string, options?: RedactSecretsOptions): stri
   let out = raw;
   out = out.replace(CONNECTION_URI_RE, "[redacted]");
   out = out.replace(URL_WITH_QUERY_RE, (match, base: string, query: string) =>
-    URL_SECRET_PARAM_RE.test(query) || (extraUrlParamRe ? extraUrlParamRe.test(query) : false)
+    options?.stripAllUrlQueries === true ||
+    URL_SECRET_PARAM_RE.test(query) ||
+    (extraUrlParamRe ? extraUrlParamRe.test(query) : false)
       ? `${base}?[redacted]`
       : match,
   );

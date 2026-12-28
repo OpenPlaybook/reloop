@@ -46,26 +46,26 @@ const GOLDEN_REDACTION_VECTORS: GoldenVector[] = [
   },
   {
     name: "emails",
-    input: "notify teacher@example.edu or phil.test+ci@mail.example.com",
+    input: "notify operator@org.example.edu or user.test+ci@mail.example.com",
     expected: "notify [redacted] or [redacted]",
   },
 ];
 
 const NEGATIVE_PRESERVATION_VECTORS: GoldenVector[] = [
   {
-    name: "normal IDs and 24-hex playId",
-    input: "playId=676f1234abcd567890123456 opusId=opus_abc123 sch_1 stu_9876 export_job01 build_123 rt_g-choice",
-    expected: "playId=676f1234abcd567890123456 opusId=opus_abc123 sch_1 stu_9876 export_job01 build_123 rt_g-choice",
+    name: "normal IDs and 24-hex runId",
+    input: "runId=676f1234abcd567890123456 workspaceId=ws_abc123 tenant_1 acct_9876 export_job01 build_123 job_task-a",
+    expected: "runId=676f1234abcd567890123456 workspaceId=ws_abc123 tenant_1 acct_9876 export_job01 build_123 job_task-a",
   },
   {
     name: "file paths and pnpm package versions",
-    input: "/srv/app-specs/prompts/grading/choice.md node_modules/.pnpm/next@16.0.1/node_modules/next/index.js",
-    expected: "/srv/app-specs/prompts/grading/choice.md node_modules/.pnpm/next@16.0.1/node_modules/next/index.js",
+    input: "/srv/app-specs/prompts/task/choice.md node_modules/.pnpm/next@16.0.1/node_modules/next/index.js",
+    expected: "/srv/app-specs/prompts/task/choice.md node_modules/.pnpm/next@16.0.1/node_modules/next/index.js",
   },
   {
     name: "HTTP status codes, non-secret query params, and normal prose",
-    input: "HTTP 502 Bad Gateway on GET /v1/plays?limit=50&status=running; Basic auth mode check; key=workspace:123",
-    expected: "HTTP 502 Bad Gateway on GET /v1/plays?limit=50&status=running; Basic auth mode check; key=workspace:123",
+    input: "HTTP 502 Bad Gateway on GET /v1/items?limit=50&status=running; Basic auth mode check; key=workspace:123",
+    expected: "HTTP 502 Bad Gateway on GET /v1/items?limit=50&status=running; Basic auth mode check; key=workspace:123",
   },
 ];
 
@@ -77,7 +77,7 @@ test("reloop sanitize: golden redaction vectors and idempotency", () => {
   }
 });
 
-test("reloop sanitize: preserves normal IDs, playIds, file paths, and HTTP status codes", () => {
+test("reloop sanitize: preserves normal IDs, runIds, file paths, and HTTP status codes", () => {
   for (const vec of NEGATIVE_PRESERVATION_VECTORS) {
     assert.equal(redactSecrets(vec.input), vec.expected, `mangled negative vector: ${vec.name}`);
   }
@@ -93,8 +93,8 @@ test("reloop sanitize: clipString and sanitizeMetadata apply redaction and keep 
 
   const meta = sanitizeMetadata(
     {
-      detail: "postgres://u:p@db/app failed for teacher@example.edu",
-      playId: "676f1234abcd567890123456",
+      detail: "postgres://u:p@db/app failed for operator@org.example.edu",
+      runId: "676f1234abcd567890123456",
       apiKey: "should-drop-key",
     },
     {
@@ -110,11 +110,11 @@ test("reloop sanitize: clipString and sanitizeMetadata apply redaction and keep 
   );
   assert.deepEqual(meta.value, {
     detail: "[redacted] failed for [redacted]",
-    playId: "676f1234abcd567890123456",
+    runId: "676f1234abcd567890123456",
   });
 });
 
-test("reloop sanitize: extraSecretParams redacts custom URL and KV params without touching unrelated params", () => {
+test("reloop sanitize: extraSecretParams longest-first precedence, #frag preservation, stripAllUrlQueries, and idempotency", () => {
   const input =
     "GET /cb?_custom_tok=sec123&page=2 and /ok?page=2&sort=asc; _custom_tok=kv_val _custom_tok=\"quoted\" other_tok=keep_me";
   assert.equal(
@@ -125,6 +125,48 @@ test("reloop sanitize: extraSecretParams redacts custom URL and KV params withou
   assert.equal(
     redactSecrets("GET /x?a+b=1&c=2 a+b=secret axb=keep", { extraSecretParams: ["a+b"] }),
     "GET /x?[redacted] a+b=[redacted] axb=keep",
+  );
+
+  // Longest-first precedence ensures shorter prefix params never shadow longer ones
+  assert.equal(
+    redactSecrets("tok_ext=secret tok=secret2 https://example.com/cb?tok_ext=sec&keep=1", {
+      extraSecretParams: ["tok", "tok_ext"] as const,
+    }),
+    "tok_ext=[redacted] tok=[redacted] https://example.com/cb?[redacted]",
+  );
+
+  // #frag preservation in unquoted query strings matched via extraKvRe
+  assert.equal(
+    redactSecrets("host.example/cb?x+sig(1)=abc&keep=1&custom_tok=qval#frag", {
+      extraSecretParams: ["x+sig(1)", "custom_tok"],
+    }),
+    "host.example/cb?x+sig(1)=[redacted]&keep=1&custom_tok=[redacted]#frag",
+  );
+
+  // stripAllUrlQueries: true strips non-secret query strings while default preserves them
+  const queryUrl = "GET /v1/items?limit=50&status=running and https://api.example.com/search?q=hello#top";
+  assert.equal(redactSecrets(queryUrl), queryUrl);
+  assert.equal(
+    redactSecrets(queryUrl, { stripAllUrlQueries: true }),
+    "GET /v1/items?[redacted] and https://api.example.com/search?[redacted]#top",
+  );
+
+  // Idempotency on both [redacted] and [REDACTED]
+  const alreadyRedactedLower =
+    'Authorization: Bearer [redacted] token=[redacted] custom_tok=[redacted] GET /v1/items?[redacted]';
+  const alreadyRedactedUpper =
+    'Authorization: Bearer [REDACTED] token=[REDACTED] custom_tok=[REDACTED] GET /v1/items?[REDACTED]';
+  assert.equal(
+    redactSecrets(alreadyRedactedLower, { extraSecretParams: ["custom_tok"], stripAllUrlQueries: true }),
+    alreadyRedactedLower,
+  );
+  assert.equal(
+    redactSecrets(alreadyRedactedUpper, { extraSecretParams: ["custom_tok"] }),
+    alreadyRedactedUpper,
+  );
+  assert.equal(
+    redactSecrets(alreadyRedactedUpper, { extraSecretParams: ["custom_tok"], stripAllUrlQueries: true }),
+    'Authorization: Bearer [REDACTED] token=[REDACTED] custom_tok=[REDACTED] GET /v1/items?[redacted]',
   );
 });
 

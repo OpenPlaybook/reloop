@@ -1,0 +1,32 @@
+{
+  "defaultTarget": "main",
+  "worktreeRoot": "..",
+  "worktreeSymlinks": ["node_modules"],
+  "preservePaths": [".cache"],
+  "maxBatchSize": 5,
+  "mergeTimeBudgetSec": 600,
+  "maxBounceCount": 2,
+  "mergeGate": [
+    {
+      "name": "unit-tests",
+      "cmd": "pnpm test",
+      "heavy": false,
+      "phase": "staging",
+      "paths": ["src/**", "bin/**", "package.json", "tsconfig*.json"]
+    },
+    {
+      "name": "typecheck",
+      "cmd": "pnpm typecheck",
+      "heavy": true,
+      "phase": "frozen",
+      "paths": ["src/**", "package.json", "tsconfig*.json"]
+    },
+    {
+      "name": "dist-hygiene",
+      "cmd": "pnpm build && test -z \"$(find dist -name '*.test.*' -print -quit)\"",
+      "heavy": false,
+      "phase": "frozen",
+      "paths": ["src/**", "package.json", "tsconfig*.json"]
+    }
+  ]
+}
