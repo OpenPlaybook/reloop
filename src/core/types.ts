@@ -123,6 +123,7 @@ export type IssueRecord<
   fixRepo?: string | null;
   resolvedRevision?: string | null;
   preFixRevisions: string[];
+  preFixCommits: string[];
   resolvedAt: string | null;
   expiresAt: string | null;
   occurrenceCount: number;
@@ -142,7 +143,10 @@ export type PublicIssueItem<
   TDomain extends string = string,
   TArea extends string = string,
   TRefKey extends string = string,
-> = Omit<IssueRecord<TDomain, TArea, TRefKey>, "actorIds" | "recentEventKeys" | "preFixRevisions">;
+> = Omit<
+  IssueRecord<TDomain, TArea, TRefKey>,
+  "actorIds" | "recentEventKeys" | "preFixRevisions" | "preFixCommits"
+>;
 
 export type ReloopTaxonomy<
   TDomain extends string = string,
@@ -383,6 +387,7 @@ export type StorePatchInput = {
   fixRepo?: string | null;
   resolvedRevision?: string | null;
   preFixRevisions?: string[];
+  preFixCommits?: string[];
   resolvedAt?: string | null;
   expiresAt?: string | null;
   title?: string;

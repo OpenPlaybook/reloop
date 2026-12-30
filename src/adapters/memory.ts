@@ -85,6 +85,7 @@ export function applyRecordPatch(doc: IssueRecord, patch: StorePatchInput): void
   if (patch.resolvedRevision === null) delete doc.resolvedRevision;
   else if (patch.resolvedRevision !== undefined) doc.resolvedRevision = patch.resolvedRevision;
   if (patch.preFixRevisions !== undefined) doc.preFixRevisions = [...patch.preFixRevisions];
+  if (patch.preFixCommits !== undefined) doc.preFixCommits = [...patch.preFixCommits];
   if (patch.resolvedAt !== undefined) doc.resolvedAt = patch.resolvedAt;
   if (patch.expiresAt !== undefined) doc.expiresAt = patch.expiresAt;
   if (patch.title !== undefined) doc.title = patch.title;

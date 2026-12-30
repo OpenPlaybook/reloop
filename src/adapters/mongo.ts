@@ -178,6 +178,9 @@ function fromMongoDoc(doc: Record<string, unknown>): IssueRecord {
     preFixRevisions: Array.isArray(doc.preFixRevisions)
       ? doc.preFixRevisions.map(String)
       : [],
+    preFixCommits: Array.isArray(doc.preFixCommits)
+      ? doc.preFixCommits.map(String)
+      : [],
     resolvedAt: toIsoOrNull(doc.resolvedAt),
     expiresAt: toIsoOrNull(doc.expiresAt),
     occurrenceCount: typeof doc.occurrenceCount === "number" ? doc.occurrenceCount : 1,
@@ -370,6 +373,7 @@ export function createMongoStore(options: MongoStoreOptions): IssueStore {
         ...(input.fixRepo ? { fixRepo: input.fixRepo } : {}),
         ...(input.resolvedRevision ? { resolvedRevision: input.resolvedRevision } : {}),
         preFixRevisions: input.preFixRevisions,
+        preFixCommits: input.preFixCommits,
         resolvedAt: input.resolvedAt ? new Date(input.resolvedAt) : null,
         expiresAt: input.expiresAt ? new Date(input.expiresAt) : null,
         occurrenceCount: input.occurrenceCount,
@@ -406,6 +410,7 @@ export function createMongoStore(options: MongoStoreOptions): IssueStore {
       if (patch.resolvedRevision === null) unsetPatch.resolvedRevision = 1;
       else if (patch.resolvedRevision !== undefined) setPatch.resolvedRevision = patch.resolvedRevision;
       if (patch.preFixRevisions !== undefined) setPatch.preFixRevisions = patch.preFixRevisions;
+      if (patch.preFixCommits !== undefined) setPatch.preFixCommits = patch.preFixCommits;
       if (patch.resolvedAt !== undefined) {
         setPatch.resolvedAt = patch.resolvedAt ? new Date(patch.resolvedAt) : null;
       }

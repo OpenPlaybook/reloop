@@ -56,11 +56,42 @@ export function toPublicIssueItem<
   TArea extends string,
   TRefKey extends string,
 >(record: IssueRecord<TDomain, TArea, TRefKey>): PublicIssueItem<TDomain, TArea, TRefKey> {
-  const { actorIds: _actorIds, recentEventKeys: _eventKeys, preFixRevisions: _preFix, ...rest } = record;
+  const {
+    actorIds: _actorIds,
+    recentEventKeys: _eventKeys,
+    preFixRevisions: _preFix,
+    preFixCommits: _preFixCommits,
+    ...rest
+  } = record;
   return {
     ...rest,
     samples: rest.samples.slice().reverse(),
   };
+}
+
+function isSameCommitSha(a: string, b: string): boolean {
+  const la = a.trim().toLowerCase();
+  const lb = b.trim().toLowerCase();
+  if (la.length < 7 || lb.length < 7) return false;
+  return la === lb || la.startsWith(lb) || lb.startsWith(la);
+}
+
+function appendPreFixCommit(
+  existing: readonly string[] | undefined,
+  commit: string | null | undefined,
+): string[] | undefined {
+  const clean = typeof commit === "string" ? commit.trim().toLowerCase() : "";
+  if (clean.length < 7) return undefined;
+  const next = (existing ?? []).map((c) => c.trim().toLowerCase()).filter((c) => c.length >= 7);
+  const matchIdx = next.findIndex((prev) => isSameCommitSha(prev, clean));
+  if (matchIdx >= 0) {
+    // Upgrade a shorter prefix to a longer SHA without duplicating the entry.
+    if (clean.length <= next[matchIdx]!.length) return undefined;
+    next[matchIdx] = clean;
+    return next.slice(-20);
+  }
+  next.push(clean);
+  return next.slice(-20);
 }
 
 function toSummaryEntry(record: IssueRecord): ReloopSummaryEntry {
@@ -294,6 +325,7 @@ export function createReloop<
           assignee: null,
           resolutionNote: "",
           preFixRevisions: [],
+          preFixCommits: [],
           resolvedAt: null,
           expiresAt: null,
           occurrenceCount: 1,
@@ -328,6 +360,7 @@ export function createReloop<
     let nextAssignee: IssueAssignee | null | undefined;
     let nextResolvedAt: string | null | undefined;
     let nextExpiresAt: string | null | undefined;
+    let nextPreFixCommits: string[] | undefined;
     let clearResolutionFields = false;
     let reopened = false;
     let pushTriageEntry: TriageLogEntry | undefined;
@@ -345,6 +378,7 @@ export function createReloop<
       if (!isPreFixStraggler) {
         reopened = true;
         clearResolutionFields = true;
+        nextPreFixCommits = appendPreFixCommit(existing.preFixCommits, existing.fixCommit);
         nextStatus = "open";
         nextResolvedAt = null;
         nextExpiresAt = null;
@@ -391,6 +425,7 @@ export function createReloop<
         ...(clearResolutionFields
           ? { fixCommit: null, fixRepo: null, resolvedRevision: null, resolutionNote: "" }
           : {}),
+        ...(nextPreFixCommits ? { preFixCommits: nextPreFixCommits } : {}),
         pushSample: sample,
         maxSamples: limits.maxSamples,
         ...(eventKey ? { pushEventKey: eventKey, maxEventKeys: limits.maxEventKeys } : {}),
@@ -653,6 +688,10 @@ export function createReloop<
     } else if (nextStatus === "resolved") {
       preFixRevisions = [];
     }
+    const nextPreFixCommits =
+      existing.status === "resolved" && nextStatus !== "resolved"
+        ? appendPreFixCommit(existing.preFixCommits, existing.fixCommit)
+        : undefined;
 
     const expiresAt = computeExpiresAt(
       {
@@ -698,6 +737,7 @@ export function createReloop<
       ...(fixRepo !== undefined ? { fixRepo } : {}),
       ...(resolvedRevision !== undefined ? { resolvedRevision } : {}),
       ...(preFixRevisions ? { preFixRevisions } : {}),
+      ...(nextPreFixCommits ? { preFixCommits: nextPreFixCommits } : {}),
       pushTriageEntry: logEntry,
       maxTriageLog: limits.maxTriageLog,
     });
@@ -847,7 +887,7 @@ export function createReloop<
         if (
           cleanId &&
           /^[0-9a-f]{7,64}$/.test(cleanSha) &&
-          commits.some((c) => c === cleanSha || c.startsWith(cleanSha) || cleanSha.startsWith(c))
+          commits.some((c) => isSameCommitSha(c, cleanSha))
         ) {
           fixes.set(cleanId, cleanSha);
         }
@@ -859,13 +899,15 @@ export function createReloop<
     let skipped = 0;
 
     for (const doc of unresolved) {
+      const isPreFixCommit = (sha: string) =>
+        (doc.preFixCommits ?? []).some((prev) => isSameCommitSha(prev, sha));
       let matchedCommit: string | undefined;
       const explicitFix = fixes.get(doc.id);
-      if (explicitFix) {
+      if (explicitFix && !isPreFixCommit(explicitFix)) {
         matchedCommit = explicitFix;
       } else if (doc.fixCommit && (!repo || !doc.fixRepo || doc.fixRepo === repo)) {
         const fc = doc.fixCommit.trim().toLowerCase();
-        if (fc.length >= 7 && commits.some((c) => c === fc || c.startsWith(fc) || fc.startsWith(c))) {
+        if (fc.length >= 7 && !isPreFixCommit(fc) && commits.some((c) => isSameCommitSha(c, fc))) {
           matchedCommit = doc.fixCommit.trim();
         }
       }

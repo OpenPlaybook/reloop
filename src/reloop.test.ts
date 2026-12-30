@@ -1350,6 +1350,7 @@ test("reloop multi-repo fixRepo: Memory, SQLite, Mongo adapter, HTTP PATCH/deplo
     fixCommit: "1234567",
     fixRepo: "repo-mongo",
     preFixRevisions: [],
+    preFixCommits: [],
     resolvedAt: null,
     expiresAt: null,
     occurrenceCount: 1,
@@ -1518,4 +1519,312 @@ test("reloop multi-repo fixRepo: Memory, SQLite, Mongo adapter, HTTP PATCH/deplo
     item: { fixRepo?: string };
   };
   assert.equal(clearRes.item.fixRepo, undefined);
+});
+
+test("reloop preFixCommits: suppresses pre-reopen trailers & fixCommit across auto/manual reopen, multi-cycle & adapters", async () => {
+  const c1Full = "11111111aaaaaaaa22222222bbbbbbbb33333333";
+  const c1Short = c1Full.slice(0, 8);
+  const c2Full = "22222222cccccccc33333333dddddddd44444444";
+  const c2Short = c2Full.slice(0, 8);
+  const c3Full = "33333333eeeeeeee44444444ffffffff55555555";
+
+  // 1. Memory store: auto-reopen (full/short SHA cross-matching), fallthrough to new fixCommit,
+  // multi-cycle suppression, 20-entry cap, manual reopen, and PublicIssueItem omission.
+  const memStore = createMemoryStore();
+  const reloop = makeReloop(memStore, () => "rev-1");
+  const created = await reloop.reportStrict({
+    kind: "runtime_bug",
+    domain: "billing",
+    area: "api",
+    code: "billing.api.prefix_commit",
+    title: "Prefix commit regression",
+    appRevision: "rev-1",
+  });
+  assert.equal("preFixCommits" in (await reloop.getById(created.id))!, false);
+
+  await reloop.update(
+    created.id,
+    { status: "resolved", fixCommit: c1Full, resolvedRevision: "rev-2" },
+    { actor: "ci:deploy", actorType: "system" },
+  );
+  const autoReopened = await reloop.reportStrict({
+    kind: "runtime_bug",
+    domain: "billing",
+    area: "api",
+    code: "billing.api.prefix_commit",
+    title: "Prefix commit regression",
+    appRevision: "rev-2",
+  });
+  assert.equal(autoReopened.reopened, true);
+  assert.deepEqual((await memStore.findById(created.id))?.preFixCommits, [c1Full]);
+  const pubAfterReopen = await reloop.getById(created.id);
+  assert.equal("preFixCommits" in pubAfterReopen!, false);
+  const listAfterReopen = await reloop.list({ kind: "runtime_bug" });
+  assert.equal("preFixCommits" in listAfterReopen.items[0]!, false);
+
+  // Subsequent deploys carrying C1 (both full 40-char and short 8-char SHAs) must skip the reopened issue
+  for (const staleSha of [c1Full, c1Short]) {
+    const dep = await reloop.markDeployed(
+      { revision: "rev-3", commits: [c1Full], fixes: { [created.id]: staleSha } },
+      { actor: "ci:deploy", actorType: "system" },
+    );
+    assert.deepEqual(dep.resolved, []);
+    assert.equal(dep.skipped, 1);
+    assert.equal((await reloop.getById(created.id))?.status, "open");
+  }
+
+  // Brand-new post-reopen commit C2 resolves cleanly even if a stale C1 trailer is also passed
+  await reloop.update(
+    created.id,
+    { status: "triaged", fixCommit: c2Short },
+    { actor: "agent:fix", actorType: "agent" },
+  );
+  const depFallthrough = await reloop.markDeployed(
+    { revision: "rev-3", commits: [c1Full, c2Full], fixes: { [created.id]: c1Full } },
+    { actor: "ci:deploy", actorType: "system" },
+  );
+  assert.deepEqual(depFallthrough.resolved, [{ id: created.id, fixCommit: c2Short }]);
+  assert.equal((await reloop.getById(created.id))?.status, "resolved");
+  // Resolving again keeps prior failed fix commits suppressed
+  assert.deepEqual((await memStore.findById(created.id))?.preFixCommits, [c1Full]);
+
+  // Cycle 2: reopen after C2 -> both C1 & C2 ignored (incl. short C2 upgraded to full C2 or matched by prefix) -> C3 resolves
+  const reopened2 = await reloop.reportStrict({
+    kind: "runtime_bug",
+    domain: "billing",
+    area: "api",
+    code: "billing.api.prefix_commit",
+    title: "Prefix commit regression",
+    appRevision: "rev-3",
+  });
+  assert.equal(reopened2.reopened, true);
+  assert.deepEqual((await memStore.findById(created.id))?.preFixCommits, [c1Full, c2Short]);
+
+  const depStaleBoth = await reloop.markDeployed(
+    { revision: "rev-4", commits: [c1Full, c2Full], fixes: { [created.id]: c2Full } },
+    { actor: "ci:deploy", actorType: "system" },
+  );
+  assert.deepEqual(depStaleBoth.resolved, []);
+  assert.equal((await reloop.getById(created.id))?.status, "open");
+
+  const depC3 = await reloop.markDeployed(
+    { revision: "rev-4", commits: [c1Full, c2Full, c3Full], fixes: { [created.id]: c3Full } },
+    { actor: "ci:deploy", actorType: "system" },
+  );
+  assert.deepEqual(depC3.resolved, [{ id: created.id, fixCommit: c3Full }]);
+  assert.equal((await reloop.getById(created.id))?.status, "resolved");
+
+  // Manual reopen via update(id, { status: "open" }) also suppresses prior fixCommit (via both fixes[id] and retained doc.fixCommit)
+  const manualReopened = await reloop.update(
+    created.id,
+    { status: "open" },
+    { actor: "human:qa", actorType: "human" },
+  );
+  assert.equal(manualReopened?.status, "open");
+  assert.equal("preFixCommits" in manualReopened!, false);
+  assert.deepEqual((await memStore.findById(created.id))?.preFixCommits, [c1Full, c2Short, c3Full]);
+
+  const depAfterManual = await reloop.markDeployed(
+    { revision: "rev-5", commits: [c3Full] },
+    { actor: "ci:deploy", actorType: "system" },
+  );
+  assert.deepEqual(depAfterManual.resolved, []);
+  assert.equal((await reloop.getById(created.id))?.status, "open");
+
+  const depAfterManualTrailer = await reloop.markDeployed(
+    { revision: "rev-5", commits: [c3Full], fixes: { [created.id]: c3Full.slice(0, 8) } },
+    { actor: "ci:deploy", actorType: "system" },
+  );
+  assert.deepEqual(depAfterManualTrailer.resolved, []);
+  assert.equal((await reloop.getById(created.id))?.status, "open");
+
+  // Cap at 20 entries and upgrade shorter prefix to full SHA in place
+  const capIssue = await reloop.reportStrict({
+    kind: "runtime_bug",
+    domain: "billing",
+    area: "api",
+    code: "billing.api.prefix_cap",
+    title: "Prefix cap check",
+    appRevision: "rev-1",
+  });
+  let shortShaFull = "";
+  for (let i = 0; i < 22; i += 1) {
+    const sha = (i + 1).toString(16).padStart(8, "a") + "0".repeat(32);
+    if (i === 2) shortShaFull = sha;
+    await reloop.update(
+      capIssue.id,
+      { status: "resolved", fixCommit: i === 2 ? sha.slice(0, 8) : sha, resolvedRevision: `r-${i}` },
+      { actor: "ci:deploy", actorType: "system" },
+    );
+    await reloop.update(capIssue.id, { status: "open" }, { actor: "human:qa", actorType: "human" });
+  }
+  const capped = (await memStore.findById(capIssue.id))?.preFixCommits ?? [];
+  assert.equal(capped.length, 20);
+  assert.equal(capped[0], shortShaFull.slice(0, 8));
+  // Upgrade matching shorter prefix to full SHA in place without growing past 20
+  await reloop.update(
+    capIssue.id,
+    { status: "resolved", fixCommit: shortShaFull, resolvedRevision: "r-up-1" },
+    { actor: "ci:deploy", actorType: "system" },
+  );
+  await reloop.update(capIssue.id, { status: "open" }, { actor: "human:qa", actorType: "human" });
+  const afterUpgrade = (await memStore.findById(capIssue.id))?.preFixCommits ?? [];
+  assert.equal(afterUpgrade.length, 20);
+  assert.equal(afterUpgrade[0], shortShaFull);
+
+  // 2. SQLite store: legacy row JSON without preFixCommits normalizes to [] and persists updates cleanly
+  const dir = mkdtempSync(join(tmpdir(), "reloop-prefix-sqlite-"));
+  const dbPath = join(dir, "issues.db");
+  const sqliteStore = createSqliteStore({ filename: dbPath, pruneIntervalMs: 0 });
+  try {
+    const { DatabaseSync } = await import("node:sqlite");
+    const rawDb = new DatabaseSync(dbPath);
+    const legacyId = "legacy-sqlite-id";
+    const legacyPayload = {
+      id: legacyId,
+      fingerprint: "billing:api:runtime_bug:legacy_prefix",
+      kind: "runtime_bug",
+      source: "runtime",
+      domain: "billing",
+      area: "api",
+      code: "legacy_prefix",
+      title: "Legacy row",
+      summary: "Legacy row without preFixCommits",
+      severity: "medium",
+      status: "resolved",
+      assignee: null,
+      resolutionNote: "",
+      fixCommit: c1Full,
+      resolvedRevision: "rev-1",
+      preFixRevisions: [],
+      resolvedAt: new Date().toISOString(),
+      expiresAt: null,
+      occurrenceCount: 1,
+      actorIds: [],
+      affectedActorCount: 0,
+      truncatedSampleCount: 0,
+      firstSeenAt: new Date().toISOString(),
+      lastSeenAt: new Date().toISOString(),
+      samples: [],
+      recentEventKeys: [],
+      triageLog: [],
+    };
+    rawDb
+      .prepare(
+        `INSERT INTO reloop_issues (id, fingerprint, kind, domain, area, code, status, meta_scope, occurrence_count, last_seen_at, expires_at, payload)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        legacyId,
+        legacyPayload.fingerprint,
+        legacyPayload.kind,
+        legacyPayload.domain,
+        legacyPayload.area,
+        legacyPayload.code,
+        legacyPayload.status,
+        null,
+        1,
+        legacyPayload.lastSeenAt,
+        null,
+        JSON.stringify(legacyPayload),
+      );
+    rawDb.close();
+
+    const loadedLegacy = await sqliteStore.findById(legacyId);
+    assert.deepEqual(loadedLegacy?.preFixCommits, []);
+
+    const sqliteReloop = makeReloop(sqliteStore, () => "rev-1");
+    await sqliteReloop.update(legacyId, { status: "open" }, { actor: "human", actorType: "human" });
+    assert.deepEqual((await sqliteStore.findById(legacyId))?.preFixCommits, [c1Full]);
+    const depLegacy = await sqliteReloop.markDeployed(
+      { revision: "rev-2", commits: [c1Full], fixes: { [legacyId]: c1Short } },
+      { actor: "ci:deploy", actorType: "system" },
+    );
+    assert.deepEqual(depLegacy.resolved, []);
+  } finally {
+    sqliteStore.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 3. Mongo store: create persists preFixCommits, updateById sets $set.preFixCommits, legacy docs default to []
+  const mongoDocs = new Map<string, Record<string, unknown>>();
+  let lastSetPatch: Record<string, unknown> | undefined;
+  let seq = 1;
+  const fakeCol: MongoCollectionLike = {
+    async findOne(filter) {
+      if ("_id" in filter) return mongoDocs.get(String(filter._id)) ?? null;
+      return null;
+    },
+    find() {
+      return {
+        sort() { return this; },
+        skip() { return this; },
+        limit() { return this; },
+        async toArray() { return []; },
+      };
+    },
+    async insertOne(doc) {
+      const id = String(seq++);
+      mongoDocs.set(id, structuredClone({ ...doc, _id: id }));
+      return { insertedId: id };
+    },
+    async updateOne(filter, update) {
+      const doc = mongoDocs.get(String(filter._id));
+      if (!doc) return { matchedCount: 0, modifiedCount: 0 };
+      if (update.$set && typeof update.$set === "object") {
+        lastSetPatch = structuredClone(update.$set as Record<string, unknown>);
+        Object.assign(doc, lastSetPatch);
+      }
+      return { matchedCount: 1, modifiedCount: 1 };
+    },
+    async countDocuments() { return 0; },
+    aggregate() { return { async toArray() { return []; } }; },
+    async deleteMany() { return { deletedCount: 0 }; },
+    async createIndex() { return "ok"; },
+  };
+  const mongoStore = createMongoStore({ getCollection: () => fakeCol, ensureIndexes: false });
+  mongoDocs.set("legacy-mongo", {
+    _id: "legacy-mongo",
+    fingerprint: "fp-legacy-mongo",
+    kind: "runtime_bug",
+    domain: "billing",
+    area: "api",
+    code: "legacy",
+    title: "Legacy Mongo",
+    summary: "Legacy Mongo",
+    status: "open",
+  });
+  assert.deepEqual((await mongoStore.findById("legacy-mongo"))?.preFixCommits, []);
+
+  const mCreated = await mongoStore.create({
+    fingerprint: "fp-mongo-prefix",
+    kind: "runtime_bug",
+    source: "runtime",
+    domain: "billing",
+    area: "api",
+    code: "billing.api.mongo_prefix",
+    title: "Mongo prefix test",
+    summary: "Mongo prefix test",
+    severity: "medium",
+    status: "open",
+    assignee: null,
+    resolutionNote: "",
+    preFixRevisions: [],
+    preFixCommits: [c1Full],
+    resolvedAt: null,
+    expiresAt: null,
+    occurrenceCount: 1,
+    actorIds: [],
+    affectedActorCount: 0,
+    truncatedSampleCount: 0,
+    firstSeenAt: new Date().toISOString(),
+    lastSeenAt: new Date().toISOString(),
+    samples: [],
+    recentEventKeys: [],
+    triageLog: [],
+  });
+  assert.deepEqual(mCreated.preFixCommits, [c1Full]);
+  const mUpdated = await mongoStore.updateById(mCreated.id, { preFixCommits: [c1Full, c2Full] });
+  assert.deepEqual(lastSetPatch?.preFixCommits, [c1Full, c2Full]);
+  assert.deepEqual(mUpdated.record?.preFixCommits, [c1Full, c2Full]);
 });

@@ -67,7 +67,13 @@ export function createSqliteStore(options: SqliteStoreOptions): IssueStore & { c
   function parseRow(row: unknown): IssueRecord | null {
     const r = row as { payload?: string } | undefined;
     if (!r?.payload) return null;
-    return JSON.parse(r.payload) as IssueRecord;
+    const parsed = JSON.parse(r.payload) as IssueRecord;
+    return {
+      ...parsed,
+      preFixCommits: Array.isArray(parsed.preFixCommits)
+        ? parsed.preFixCommits.map(String)
+        : [],
+    };
   }
 
   function maybePrune(now: Date): void {
