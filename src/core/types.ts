@@ -258,14 +258,8 @@ export type ReloopMarkDeployedResult = {
   skipped: number;
 };
 
-export type ReloopListQuery<
-  TDomain extends string = string,
-  TArea extends string = string,
-  TRefKey extends string = string,
-> = {
+type BaseQueryFilter = {
   kind?: IssueKind;
-  domain?: TDomain | "all";
-  area?: TArea | string;
   code?: string;
   codePrefix?: string;
   fingerprint?: string;
@@ -277,10 +271,19 @@ export type ReloopListQuery<
   metaScope?: MetaScope;
   revision?: string;
   fixRepo?: string;
-  since?: Date | string;
   q?: string;
-  refs?: Partial<Record<TRefKey, string>>;
   sort?: IssueSort;
+};
+
+export type ReloopListQuery<
+  TDomain extends string = string,
+  TArea extends string = string,
+  TRefKey extends string = string,
+> = BaseQueryFilter & {
+  domain?: TDomain | "all";
+  area?: TArea | string;
+  since?: Date | string;
+  refs?: Partial<Record<TRefKey, string>>;
   page?: number;
   pageSize?: number;
 };
@@ -361,25 +364,11 @@ export type ReloopSchemaPayload<
   drilldownHints: Record<string, string>;
 };
 
-export type StoreQueryFilter = {
-  kind?: IssueKind;
+export type StoreQueryFilter = BaseQueryFilter & {
   domain?: string;
   area?: string;
-  code?: string;
-  codePrefix?: string;
-  fingerprint?: string;
-  status?: IssueStatusFilter;
-  assignee?: string;
-  assigneeRef?: string;
-  assignment?: IssueAssignmentFilter;
-  source?: IssueSource;
-  metaScope?: MetaScope;
-  revision?: string;
-  fixRepo?: string;
   since?: Date;
-  q?: string;
   refs?: Record<string, string>;
-  sort?: IssueSort;
   page: number;
   pageSize: number;
 };
