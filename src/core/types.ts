@@ -88,6 +88,7 @@ export type TriageLogEntry = {
   note?: string;
   commit?: string;
   revision?: string;
+  repo?: string;
 };
 
 export type MetaFeedbackDetails = {
@@ -119,6 +120,7 @@ export type IssueRecord<
   assignee: IssueAssignee | null;
   resolutionNote: string;
   fixCommit?: string | null;
+  fixRepo?: string | null;
   resolvedRevision?: string | null;
   preFixRevisions: string[];
   resolvedAt: string | null;
@@ -232,6 +234,7 @@ export type ReloopUpdateInput = {
   claim?: boolean;
   resolutionNote?: string;
   fixCommit?: string | null;
+  fixRepo?: string | null;
   resolvedRevision?: string | null;
 };
 
@@ -242,6 +245,7 @@ export type ReloopUpdateContext = {
 
 export type ReloopMarkDeployedInput = {
   revision: string;
+  repo?: string;
   commits?: string[];
   fixes?: Record<string, string>;
 };
@@ -249,6 +253,7 @@ export type ReloopMarkDeployedInput = {
 export type ReloopMarkDeployedResult = {
   ok: true;
   revision: string;
+  repo?: string;
   resolved: Array<{ id: string; fixCommit?: string }>;
   skipped: number;
 };
@@ -271,6 +276,7 @@ export type ReloopListQuery<
   source?: IssueSource;
   metaScope?: MetaScope;
   revision?: string;
+  fixRepo?: string;
   since?: Date | string;
   q?: string;
   refs?: Partial<Record<TRefKey, string>>;
@@ -369,6 +375,7 @@ export type StoreQueryFilter = {
   source?: IssueSource;
   metaScope?: MetaScope;
   revision?: string;
+  fixRepo?: string;
   since?: Date;
   q?: string;
   refs?: Record<string, string>;
@@ -384,6 +391,7 @@ export type StorePatchInput = {
   assignee?: IssueAssignee | null;
   resolutionNote?: string;
   fixCommit?: string | null;
+  fixRepo?: string | null;
   resolvedRevision?: string | null;
   preFixRevisions?: string[];
   resolvedAt?: string | null;

@@ -118,6 +118,7 @@ function fromTriageDoc(raw: Record<string, unknown>): TriageLogEntry {
     ...(typeof raw.note === "string" ? { note: raw.note } : {}),
     ...(typeof raw.commit === "string" ? { commit: raw.commit } : {}),
     ...(typeof raw.revision === "string" ? { revision: raw.revision } : {}),
+    ...(typeof raw.repo === "string" && raw.repo ? { repo: raw.repo } : {}),
   };
 }
 
@@ -170,6 +171,7 @@ function fromMongoDoc(doc: Record<string, unknown>): IssueRecord {
     assignee: fromAssigneeDoc(doc.assignee),
     resolutionNote: String(doc.resolutionNote ?? ""),
     ...(typeof doc.fixCommit === "string" && doc.fixCommit ? { fixCommit: doc.fixCommit } : {}),
+    ...(typeof doc.fixRepo === "string" && doc.fixRepo ? { fixRepo: doc.fixRepo } : {}),
     ...(typeof doc.resolvedRevision === "string" && doc.resolvedRevision
       ? { resolvedRevision: doc.resolvedRevision }
       : {}),
@@ -218,6 +220,7 @@ function toTriageDoc(entry: TriageLogEntry): Record<string, unknown> {
     ...(entry.note ? { note: entry.note } : {}),
     ...(entry.commit ? { commit: entry.commit } : {}),
     ...(entry.revision ? { revision: entry.revision } : {}),
+    ...(entry.repo ? { repo: entry.repo } : {}),
   };
 }
 
@@ -231,6 +234,7 @@ function buildMongoQuery(filter: StoreQueryFilter): Record<string, unknown> {
     query.code = { $regex: `^${escapeRegExp(filter.codePrefix)}` };
   }
   if (filter.fingerprint) query.fingerprint = filter.fingerprint;
+  if (filter.fixRepo) query.fixRepo = filter.fixRepo;
   if (filter.source) query.source = filter.source;
   if (filter.metaScope) query["meta.scope"] = filter.metaScope;
   if (filter.assignee) query["assignee.id"] = filter.assignee;
@@ -363,6 +367,7 @@ export function createMongoStore(options: MongoStoreOptions): IssueStore {
         assignee: input.assignee ?? null,
         resolutionNote: input.resolutionNote,
         ...(input.fixCommit ? { fixCommit: input.fixCommit } : {}),
+        ...(input.fixRepo ? { fixRepo: input.fixRepo } : {}),
         ...(input.resolvedRevision ? { resolvedRevision: input.resolvedRevision } : {}),
         preFixRevisions: input.preFixRevisions,
         resolvedAt: input.resolvedAt ? new Date(input.resolvedAt) : null,
@@ -396,6 +401,8 @@ export function createMongoStore(options: MongoStoreOptions): IssueStore {
       if (patch.resolutionNote !== undefined) setPatch.resolutionNote = patch.resolutionNote;
       if (patch.fixCommit === null) unsetPatch.fixCommit = 1;
       else if (patch.fixCommit !== undefined) setPatch.fixCommit = patch.fixCommit;
+      if (patch.fixRepo === null) unsetPatch.fixRepo = 1;
+      else if (patch.fixRepo !== undefined) setPatch.fixRepo = patch.fixRepo;
       if (patch.resolvedRevision === null) unsetPatch.resolvedRevision = 1;
       else if (patch.resolvedRevision !== undefined) setPatch.resolvedRevision = patch.resolvedRevision;
       if (patch.preFixRevisions !== undefined) setPatch.preFixRevisions = patch.preFixRevisions;

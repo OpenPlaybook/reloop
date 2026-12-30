@@ -150,6 +150,7 @@ export function createReloopHttpHandler<
           source: asEnum<IssueSource>(sp.get("source"), RELOOP_SOURCES),
           metaScope: asEnum<MetaScope>(sp.get("metaScope") ?? sp.get("scope"), META_SCOPES),
           revision: sp.get("revision")?.trim() || undefined,
+          fixRepo: sp.get("fixRepo")?.trim() || undefined,
           since: sp.get("since")?.trim() || undefined,
           q: sp.get("q")?.trim().slice(0, 200) || undefined,
           refs: Object.keys(refs).length > 0 ? (refs as Partial<Record<TRefKey, string>>) : undefined,
@@ -171,6 +172,21 @@ export function createReloopHttpHandler<
         } catch {
           return json({ ok: false, error: "invalid_json" }, 400);
         }
+
+        const rawSource = body.source;
+        const parsedSource = asEnum<IssueSource>(
+          typeof rawSource === "string" ? rawSource : null,
+          RELOOP_SOURCES,
+        );
+        if (
+          rawSource !== undefined &&
+          rawSource !== null &&
+          rawSource !== "" &&
+          !parsedSource
+        ) {
+          return json({ ok: false, error: "invalid_source" }, 400);
+        }
+        const source: IssueSource = parsedSource ?? "agent";
 
         const kind = asEnum<IssueKind>(typeof body.kind === "string" ? body.kind : null, RELOOP_KINDS);
         if (kind === "meta_feedback" || body.meta) {
@@ -205,7 +221,7 @@ export function createReloopHttpHandler<
               typeof body.severity === "string" ? body.severity : null,
               RELOOP_SEVERITIES,
             ) ?? "low",
-            source: asEnum<IssueSource>(typeof body.source === "string" ? body.source : null, RELOOP_SOURCES) ?? "agent",
+            source,
             targetCode: typeof metaObj.targetCode === "string" ? metaObj.targetCode : undefined,
             targetFingerprint:
               typeof metaObj.targetFingerprint === "string" ? metaObj.targetFingerprint : undefined,
@@ -248,7 +264,7 @@ export function createReloopHttpHandler<
         }
         const created = await options.reloop.reportStrict({
           kind,
-          source: asEnum<IssueSource>(typeof body.source === "string" ? body.source : null, RELOOP_SOURCES) ?? "agent",
+          source,
           domain,
           area,
           code,
@@ -297,6 +313,13 @@ export function createReloopHttpHandler<
         if (!revision) {
           return json({ ok: false, error: "invalid_revision" }, 400);
         }
+        let repo: string | undefined;
+        if (body.repo !== undefined) {
+          if (typeof body.repo !== "string" || !body.repo.trim()) {
+            return json({ ok: false, error: "invalid_payload" }, 400);
+          }
+          repo = body.repo.trim();
+        }
         const commits = Array.isArray(body.commits)
           ? body.commits.filter((c): c is string => typeof c === "string")
           : undefined;
@@ -308,7 +331,7 @@ export function createReloopHttpHandler<
           }
         }
         const result = await options.reloop.markDeployed(
-          { revision, commits, fixes },
+          { revision, ...(repo ? { repo } : {}), commits, fixes },
           { actor, actorType: "agent" },
         );
         for (const item of result.resolved) {
@@ -320,6 +343,7 @@ export function createReloopHttpHandler<
             metadata: {
               status: "resolved",
               resolvedRevision: result.revision,
+              ...(result.repo ? { repo: result.repo } : {}),
               ...(item.fixCommit ? { fixCommit: item.fixCommit } : {}),
             },
           });
@@ -380,6 +404,9 @@ export function createReloopHttpHandler<
             (body.fixCommit !== undefined &&
               body.fixCommit !== null &&
               (typeof body.fixCommit !== "string" || !body.fixCommit.trim())) ||
+            (body.fixRepo !== undefined &&
+              body.fixRepo !== null &&
+              (typeof body.fixRepo !== "string" || !body.fixRepo.trim())) ||
             (body.resolvedRevision !== undefined &&
               body.resolvedRevision !== null &&
               (typeof body.resolvedRevision !== "string" || !body.resolvedRevision.trim())) ||
@@ -389,9 +416,10 @@ export function createReloopHttpHandler<
           }
           const claim = body.claim === true;
           const hasCommit = body.fixCommit === null || typeof body.fixCommit === "string";
+          const hasFixRepo = body.fixRepo === null || typeof body.fixRepo === "string";
           const hasRev = body.resolvedRevision === null || typeof body.resolvedRevision === "string";
           const hasNote = typeof body.resolutionNote === "string";
-          if (!status && assignee === undefined && !claim && !hasCommit && !hasRev && !hasNote) {
+          if (!status && assignee === undefined && !claim && !hasCommit && !hasFixRepo && !hasRev && !hasNote) {
             return json({ ok: false, error: "empty_patch" }, 400);
           }
 
@@ -408,6 +436,12 @@ export function createReloopHttpHandler<
                   ? null
                   : typeof body.fixCommit === "string"
                     ? body.fixCommit
+                    : undefined,
+              fixRepo:
+                body.fixRepo === null
+                  ? null
+                  : typeof body.fixRepo === "string"
+                    ? body.fixRepo
                     : undefined,
               resolvedRevision:
                 body.resolvedRevision === null
@@ -429,6 +463,7 @@ export function createReloopHttpHandler<
               ...(assignee !== undefined ? { assignee: assignee?.id ?? null } : {}),
               ...(claim ? { claim: true } : {}),
               fixCommit: body.fixCommit,
+              fixRepo: body.fixRepo,
               resolvedRevision: body.resolvedRevision,
             },
           });

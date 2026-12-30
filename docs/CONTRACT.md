@@ -14,7 +14,7 @@
 | Storage adapters (incl. 7 Mongo indexes) & HTTP HMAC v1 protocol (`buildSignaturePayload`, `signReloopRequest`) | `src/adapters/{mongo,sqlite,memory}.ts`, `src/http/{auth,handler}.ts` |
 | Secret/URI/JWT/query/KV/email redaction (`redactSecrets`, `clipString`, `sanitizeMetadata`, `RedactSecretsOptions`) | `src/core/sanitize.ts` |
 | Golden redaction & negative-preservation test vectors (`GOLDEN_REDACTION_VECTORS`, `NEGATIVE_PRESERVATION_VECTORS`) | `src/sanitize.test.ts` |
-| 6-command CLI (`status`, `list`, `show`, `set`, `meta`, `sync`), `Reloop-Fixes` trailer parser (`extractFixTrailersFromLog`) & config loader | `src/core/trailers.ts`, `src/cli/{index,config}.ts`, `README.md` |
+| 7-command CLI (`status`, `list`, `show`, `set`, `report`, `meta`, `sync`), `Reloop-Fixes` trailer parser (`extractFixTrailersFromLog`) & config loader (`resolveRepoName`) | `src/core/trailers.ts`, `src/cli/{index,config}.ts`, `README.md` |
 | Build hygiene & CI (`tsconfig.build.json` excluding `*.test.ts` from `dist/`) | `tsconfig.build.json`, `.github/workflows/ci.yml` |
 | Agent operational workflow SOP | `skills/reloop/SKILL.md` |
 
@@ -33,7 +33,9 @@
 - **Only real defects enter `runtime_bug`**: Expected `4xx`, auth rejection, client disconnects/`AbortError`/`499`/`503` maintenance, and user-input errors **MUST NOT** be reported as `runtime_bug`.
 - **Non-blocking & visible reporter failure**: Product 5xx hooks coalesce per-fingerprint in memory with a bounded ring buffer and enqueue non-blockingly; failures inside issue reporting itself log cleanly to `stderr` rather than recursively failing requests.
 - **Product-agnostic package & skill**: Neither `src/`, core redaction lists, nor packaged `skills/reloop/SKILL.md` (shipped in npm `files`) may contain product-specific domain names, param names, or example issue codes. Hosts inject product-specific secret param names via `extraSecretParams?: readonly string[]` (`RedactSecretsOptions` / `ReloopConfig`) rather than hardcoding them inside `src/core/sanitize.ts`.
-- **Retention & patch semantics**: `retention` `days=0` means immediate expiry. `PATCH /issues/:id` clears `fixCommit` / `resolvedRevision` when passed `null` and rejects empty/whitespace patches with `invalid_patch`.
+- **Retention & patch semantics**: `retention` `days=0` means immediate expiry. `PATCH /issues/:id` clears `fixCommit` / `fixRepo` / `resolvedRevision` when passed `null` and rejects empty/whitespace patches with `invalid_patch`.
+- **Orthogonal `report` verb**: `reloop report` targets `POST /issues` for product issues (`runtime_bug`, `agent_quality`, `capability_gap`, `user_feedback`), defaults `--source` to `"agent"`, enforces server-side redaction and low-cardinality default fingerprint `${domain}:${area}:${kind}:${code}`, and rejects `kind: "meta_feedback"` (use `reloop meta`). `POST /issues` rejects non-empty invalid `source` values with `400 invalid_source`.
+- **Multi-repo fix closure (`fixRepo` / `POST /deploy.repo`)**: Unresolved issues record optional `fixRepo` alongside `fixCommit`; `TriageLogEntry` and `ReloopMarkDeployedResult` record optional `repo`. Reopen clears `fixRepo` alongside `fixCommit`, `resolvedRevision`, and `resolutionNote`. During `POST /deploy`, explicit `fixes[id]` validated against `commits` resolve the issue and stamp `repo` onto `fixRepo` when supplied; existing `doc.fixCommit` prefix matches resolve **only** when `!input.repo || !doc.fixRepo || doc.fixRepo === input.repo` (preventing accidental cross-repo closure while keeping backwards compatibility). `POST /deploy` rejects invalid non-string or blank `repo` with `400 invalid_payload`. `GET /issues?fixRepo=<name>` / `reloop list --fix-repo <name>` filter by `fixRepo`. CLI `resolveRepoName` resolves `--repo` > `.reloop.json` `repo` > `basename(git --show-toplevel)`.
 
 ### Evolution
 - Zero wire version numbers in stored issue records or HTTP payloads. Use `CONTRACT_CHANGELOG.md` and Expand → Migrate → Contract for breaking changes to exports, CLI flags, HTTP shapes, or golden redaction vectors.
@@ -44,4 +46,4 @@
 
 - **Why ship adapters as subpath exports (`./mongo`, `./sqlite`, `./memory`, `./http`)?** Hosts pay only for the storage driver they use and share identical retention, dedup, and sanitization logic across services and local tests.
 - **Why golden redaction vectors + negative-preservation vectors?** Over-aggressive regexes silently destroy diagnostic context; dual vector suites prevent both secret leaks and blind over-redaction when tuning patterns.
-- **Why keep `reloop` CLI to 6 verbs (`status`, `list`, `show`, `set`, `meta`, `sync`)?** Small stable surface minimizes agent prompt overhead and keeps automated triage scripts predictable.
+- **Why keep `reloop` CLI to 7 verbs (`status`, `list`, `show`, `set`, `report`, `meta`, `sync`)?** Small stable surface separates product issue reporting (`report`), telemetry/SDK meta-feedback (`meta`), triage (`list`/`show`/`set`), and git/deploy closure (`sync`) without overlapping responsibilities.

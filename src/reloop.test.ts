@@ -13,7 +13,7 @@ import { dirname } from "node:path";
 import { createMemoryStore } from "./adapters/memory.js";
 import { createMongoStore, type MongoCollectionLike } from "./adapters/mongo.js";
 import { createSqliteStore } from "./adapters/sqlite.js";
-import { loadGlobalProjects, resolveTargetProjects } from "./cli/config.js";
+import { loadGlobalProjects, resolveRepoName, resolveTargetProjects } from "./cli/config.js";
 import {
   RELOOP_ACTOR_HEADER,
   RELOOP_SIG_HEADER,
@@ -936,4 +936,586 @@ test("reloop cli: -h, value-flag guard, list --all pagination, meta flags, set c
   };
   assert.equal(setJson.item.fixCommit, undefined);
   assert.equal(setJson.item.resolvedRevision, undefined);
+});
+
+test("reloop report CLI e2e: default source, dedup, redaction, refs/meta merge, and meta_feedback rejection", async (t) => {
+  const secret = "report-cli-secret";
+  const reloop = makeReloop(createMemoryStore());
+  const handler = createReloopHttpHandler({ reloop, getSecret: () => secret });
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const body = Buffer.concat(chunks);
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const subpath = url.pathname.replace(/^\/api\/internal\/reloop/, "") || "/";
+    const headers = new Headers();
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (typeof v === "string") headers.set(k, v);
+    }
+    const response = await handler(
+      new Request(`http://127.0.0.1${url.pathname}${url.search}`, {
+        method: req.method,
+        headers,
+        body: req.method === "GET" || req.method === "HEAD" ? undefined : body,
+      }),
+      subpath,
+    );
+    res.statusCode = response.status;
+    response.headers.forEach((v, k) => res.setHeader(k, v));
+    res.end(Buffer.from(await response.arrayBuffer()));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  const baseUrl = `http://127.0.0.1:${port}/api/internal/reloop`;
+  const tmpDir = mkdtempSync(join(tmpdir(), "reloop-report-cli-"));
+  const binPath = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "reloop.mjs");
+  t.after(() => {
+    server.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const runCli = async (args: string[]) =>
+    execFileAsync(process.execPath, [binPath, ...args], {
+      cwd: tmpDir,
+      encoding: "utf8",
+      env: { ...process.env, RELOOP_URL: baseUrl, RELOOP_SECRET: secret },
+    });
+
+  // Rejects meta_feedback cleanly and points to reloop meta
+  await assert.rejects(
+    () =>
+      runCli([
+        "report",
+        "--kind",
+        "meta_feedback",
+        "--domain",
+        "platform",
+        "--area",
+        "telemetry",
+        "--code",
+        "x",
+        "--title",
+        "Wrong verb",
+      ]),
+    /reloop meta/i,
+  );
+
+  // Rejects invalid source and invalid meta-json
+  await assert.rejects(
+    () =>
+      runCli([
+        "report",
+        "--kind",
+        "runtime_bug",
+        "--domain",
+        "billing",
+        "--area",
+        "api",
+        "--code",
+        "billing.api.bad_src",
+        "--title",
+        "Bad src",
+        "--source",
+        "cron",
+      ]),
+    /Invalid --source/,
+  );
+  await assert.rejects(
+    () =>
+      runCli([
+        "report",
+        "--kind",
+        "runtime_bug",
+        "--domain",
+        "billing",
+        "--area",
+        "api",
+        "--code",
+        "billing.api.bad_meta",
+        "--title",
+        "Bad meta",
+        "--meta-json",
+        "[1,2]",
+      ]),
+    /JSON object/,
+  );
+
+  // HTTP POST /issues rejects invalid non-empty source
+  const ts = String(Math.floor(Date.now() / 1000));
+  const badSrcBody = JSON.stringify({
+    kind: "runtime_bug",
+    source: "cron",
+    domain: "billing",
+    area: "api",
+    code: "billing.api.bad",
+    title: "Bad",
+  });
+  const badSrcSig = signReloopRequest({ secret, ts, method: "POST", pathAndQuery: "/issues", actor: "agent:test", body: badSrcBody });
+  const badSrcRes = await handler(
+    new Request(`${baseUrl}/issues`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        [RELOOP_TS_HEADER]: ts,
+        [RELOOP_SIG_HEADER]: badSrcSig,
+        [RELOOP_ACTOR_HEADER]: "agent:test",
+      },
+      body: badSrcBody,
+    }),
+    "/issues",
+  );
+  assert.equal(badSrcRes.status, 400);
+  assert.equal(((await badSrcRes.json()) as { error: string }).error, "invalid_source");
+
+  // Full report with secrets in summary/refs/metadata + --meta-json merged with --meta
+  const firstOut = await runCli([
+    "report",
+    "--kind",
+    "agent_quality",
+    "--domain",
+    "billing",
+    "--area",
+    "api",
+    "--code",
+    "billing.api.leak_check",
+    "--title",
+    "Leak check Bearer eyJ123456",
+    "--summary",
+    "operator@example.org hit /cb?token=secret123",
+    "--severity",
+    "high",
+    "--rev",
+    "rev-report-1",
+    "--event-key",
+    "evt-1",
+    "--ref",
+    "tenantId=t-9",
+    "--ref",
+    "url=https://a.test/x?sig=abc",
+    "--meta-json",
+    '{"step":"parse","retries":2}',
+    "--meta",
+    "retries=3",
+    "--meta",
+    "detail=password=hunter2",
+    "--meta",
+    "apiKey=drop-me",
+  ]);
+  const first = JSON.parse(firstOut.stdout) as {
+    ok: boolean;
+    id: string;
+    fingerprint: string;
+    created: boolean;
+    reopened: boolean;
+    item: {
+      source: string;
+      severity: string;
+      title: string;
+      summary: string;
+      occurrenceCount: number;
+      samples: Array<{
+        appRevision?: string;
+        refs?: Record<string, string>;
+        metadata?: Record<string, unknown>;
+      }>;
+    };
+  };
+  assert.equal(first.ok, true);
+  assert.equal(first.created, true);
+  assert.equal(first.reopened, false);
+  assert.equal(first.fingerprint, "billing:api:agent_quality:billing.api.leak_check");
+  assert.equal(first.item.source, "agent");
+  assert.equal(first.item.severity, "high");
+  assert.equal(first.item.title, "Leak check Bearer [redacted]");
+  assert.equal(first.item.summary, "[redacted] hit /cb?[redacted]");
+  assert.equal(first.item.samples[0]?.appRevision, "rev-report-1");
+  assert.equal(first.item.samples[0]?.refs?.tenantId, "t-9");
+  assert.equal(first.item.samples[0]?.refs?.url, "https://a.test/x?[redacted]");
+  assert.equal(first.item.samples[0]?.metadata?.step, "parse");
+  assert.equal(first.item.samples[0]?.metadata?.retries, "3");
+  assert.equal(first.item.samples[0]?.metadata?.detail, "password=[redacted]");
+  assert.equal("apiKey" in (first.item.samples[0]?.metadata ?? {}), false);
+
+  // Event-key dedup returns created: false without incrementing occurrenceCount
+  const dedupOut = await runCli([
+    "report",
+    "--kind",
+    "agent_quality",
+    "--domain",
+    "billing",
+    "--area",
+    "api",
+    "--code",
+    "billing.api.leak_check",
+    "--title",
+    "Leak check",
+    "--event-key",
+    "evt-1",
+  ]);
+  const dedup = JSON.parse(dedupOut.stdout) as { id: string; created: boolean; item: { occurrenceCount: number } };
+  assert.equal(dedup.id, first.id);
+  assert.equal(dedup.created, false);
+  assert.equal(dedup.item.occurrenceCount, 1);
+
+  // New event key merges into same fingerprint
+  const secondOut = await runCli([
+    "report",
+    "--kind",
+    "agent_quality",
+    "--domain",
+    "billing",
+    "--area",
+    "api",
+    "--code",
+    "billing.api.leak_check",
+    "--title",
+    "Leak check",
+    "--event-key",
+    "evt-2",
+  ]);
+  const second = JSON.parse(secondOut.stdout) as { id: string; created: boolean; item: { occurrenceCount: number } };
+  assert.equal(second.id, first.id);
+  assert.equal(second.created, false);
+  assert.equal(second.item.occurrenceCount, 2);
+});
+
+test("reloop multi-repo fixRepo: Memory, SQLite, Mongo adapter, HTTP PATCH/deploy guards, reopen clear & CLI sync", async (t) => {
+  // 1. Memory + SQLite lifecycle (cross-repo deploy guard, reopen clears fixRepo, filter by fixRepo)
+  for (const kind of ["memory", "sqlite"] as const) {
+    const dir = kind === "sqlite" ? mkdtempSync(join(tmpdir(), "reloop-fixrepo-sqlite-")) : null;
+    const store =
+      kind === "memory"
+        ? createMemoryStore()
+        : createSqliteStore({ filename: join(dir!, "issues.db"), pruneIntervalMs: 0 });
+    try {
+      const reloop = makeReloop(store, () => "rev-1");
+      const aIssue = await reloop.reportStrict({
+        kind: "runtime_bug",
+        domain: "billing",
+        area: "api",
+        code: "billing.api.repo_a",
+        title: "Repo A issue",
+        appRevision: "rev-1",
+      });
+      const bIssue = await reloop.reportStrict({
+        kind: "runtime_bug",
+        domain: "billing",
+        area: "api",
+        code: "billing.api.repo_b",
+        title: "Repo B issue",
+        appRevision: "rev-1",
+      });
+      const legacyIssue = await reloop.reportStrict({
+        kind: "runtime_bug",
+        domain: "billing",
+        area: "api",
+        code: "billing.api.legacy",
+        title: "Legacy no-repo issue",
+        appRevision: "rev-1",
+      });
+
+      // Intentionally reuse overlapping SHA prefix across repo-a and repo-b
+      await reloop.update(
+        aIssue.id,
+        { status: "triaged", fixCommit: "abcd1234", fixRepo: "repo-a" },
+        { actor: "agent:a", actorType: "agent" },
+      );
+      await reloop.update(
+        bIssue.id,
+        { status: "triaged", fixCommit: "abcd1234", fixRepo: "repo-b" },
+        { actor: "agent:b", actorType: "agent" },
+      );
+      await reloop.update(
+        legacyIssue.id,
+        { status: "triaged", fixCommit: "abcd12345678" },
+        { actor: "agent:l", actorType: "agent" },
+      );
+
+      // List filter by fixRepo
+      const filteredA = await reloop.list({ fixRepo: "repo-a" });
+      assert.deepEqual(filteredA.items.map((x) => x.id), [aIssue.id]);
+
+      // Deploying repo-a resolves repo-a + legacy, does NOT close repo-b
+      const depA = await reloop.markDeployed(
+        { revision: "rev-a-deploy", repo: "repo-a", commits: ["abcd1234567890"] },
+        { actor: "ci:a", actorType: "system" },
+      );
+      assert.equal(depA.repo, "repo-a");
+      assert.deepEqual(
+        depA.resolved.map((r) => r.id).sort(),
+        [aIssue.id, legacyIssue.id].sort(),
+      );
+      assert.equal((await reloop.getById(aIssue.id))?.status, "resolved");
+      assert.equal((await reloop.getById(aIssue.id))?.triageLog.at(-1)?.repo, "repo-a");
+      assert.equal((await reloop.getById(legacyIssue.id))?.status, "resolved");
+      assert.equal((await reloop.getById(legacyIssue.id))?.fixRepo, "repo-a");
+      assert.equal((await reloop.getById(bIssue.id))?.status, "triaged");
+      assert.equal((await reloop.getById(bIssue.id))?.fixRepo, "repo-b");
+
+      // Deploying repo-b resolves repo-b
+      const depB = await reloop.markDeployed(
+        { revision: "rev-b-deploy", repo: "repo-b", commits: ["abcd1234999999"] },
+        { actor: "ci:b", actorType: "system" },
+      );
+      assert.equal(depB.repo, "repo-b");
+      assert.deepEqual(depB.resolved.map((r) => r.id), [bIssue.id]);
+      assert.equal((await reloop.getById(bIssue.id))?.status, "resolved");
+      assert.equal((await reloop.getById(bIssue.id))?.triageLog.at(-1)?.repo, "repo-b");
+
+      // Reopen clears fixRepo alongside fixCommit/resolvedRevision/resolutionNote
+      const reopenRes = await reloop.reportStrict({
+        kind: "runtime_bug",
+        domain: "billing",
+        area: "api",
+        code: "billing.api.repo_a",
+        title: "Repo A issue",
+        appRevision: "rev-a-deploy",
+      });
+      assert.equal(reopenRes.reopened, true);
+      const afterReopen = await reloop.getById(aIssue.id);
+      assert.equal(afterReopen?.fixRepo, undefined);
+      assert.equal(afterReopen?.fixCommit, undefined);
+      assert.equal(afterReopen?.resolvedRevision, undefined);
+      assert.equal(afterReopen?.resolutionNote, "");
+    } finally {
+      if ("close" in store && typeof store.close === "function") store.close();
+      if (dir) rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 2. Mongo adapter: create/read/set/unset fixRepo, TriageLogEntry.repo, and fixRepo filter
+  const docs = new Map<string, Record<string, unknown>>();
+  let seq = 1;
+  let lastQuery: Record<string, unknown> = {};
+  const fakeCol: MongoCollectionLike = {
+    async findOne(filter) {
+      if ("_id" in filter) return docs.get(String(filter._id)) ?? null;
+      if ("fingerprint" in filter) {
+        return [...docs.values()].find((d) => d.fingerprint === filter.fingerprint) ?? null;
+      }
+      return null;
+    },
+    find(f) {
+      lastQuery = f;
+      return {
+        sort() { return this; },
+        skip() { return this; },
+        limit() { return this; },
+        async toArray() { return []; },
+      };
+    },
+    async insertOne(doc) {
+      const id = String(seq++);
+      docs.set(id, structuredClone({ ...doc, _id: id }));
+      return { insertedId: id };
+    },
+    async updateOne(filter, update) {
+      const doc = docs.get(String(filter._id));
+      if (!doc) return { matchedCount: 0, modifiedCount: 0 };
+      if (update.$set && typeof update.$set === "object") {
+        Object.assign(doc, structuredClone(update.$set));
+      }
+      if (update.$unset && typeof update.$unset === "object") {
+        for (const k of Object.keys(update.$unset as Record<string, unknown>)) delete doc[k];
+      }
+      if (update.$push && typeof update.$push === "object") {
+        const push = update.$push as Record<string, { $each?: unknown[]; $slice?: number }>;
+        for (const [k, spec] of Object.entries(push)) {
+          const arr = Array.isArray(doc[k]) ? (doc[k] as unknown[]) : [];
+          const next = [...arr, ...structuredClone(spec.$each ?? [])];
+          doc[k] = typeof spec.$slice === "number" ? next.slice(spec.$slice) : next;
+        }
+      }
+      return { matchedCount: 1, modifiedCount: 1 };
+    },
+    async countDocuments() { return 0; },
+    aggregate() { return { async toArray() { return []; } }; },
+    async deleteMany() { return { deletedCount: 0 }; },
+    async createIndex() { return "ok"; },
+  };
+  const mongoStore = createMongoStore({ getCollection: () => fakeCol, ensureIndexes: false });
+  const mCreated = await mongoStore.create({
+    fingerprint: "fp-mongo-repo",
+    kind: "runtime_bug",
+    source: "agent",
+    domain: "billing",
+    area: "api",
+    code: "billing.api.mongo_repo",
+    title: "Mongo repo test",
+    summary: "Mongo repo test",
+    severity: "medium",
+    status: "triaged",
+    assignee: null,
+    resolutionNote: "",
+    fixCommit: "1234567",
+    fixRepo: "repo-mongo",
+    preFixRevisions: [],
+    resolvedAt: null,
+    expiresAt: null,
+    occurrenceCount: 1,
+    actorIds: [],
+    affectedActorCount: 0,
+    truncatedSampleCount: 0,
+    firstSeenAt: new Date().toISOString(),
+    lastSeenAt: new Date().toISOString(),
+    samples: [],
+    recentEventKeys: [],
+    triageLog: [{ at: new Date().toISOString(), actor: "agent:m", action: "note", repo: "repo-mongo" }],
+  });
+  assert.equal(mCreated.fixRepo, "repo-mongo");
+  assert.equal(mCreated.triageLog[0]?.repo, "repo-mongo");
+  await mongoStore.query({ page: 1, pageSize: 10, fixRepo: "repo-mongo" });
+  assert.equal(lastQuery.fixRepo, "repo-mongo");
+  const mCleared = await mongoStore.updateById(mCreated.id, { fixRepo: null });
+  assert.equal(mCleared.record?.fixRepo, undefined);
+
+  // 3. HTTP PATCH/POST /deploy validation + CLI sync --push / --deploy --repo / set --fix-repo e2e
+  const secret = "multirepo-cli-secret";
+  const reloop = makeReloop(createMemoryStore(), () => "rev-0");
+  const handler = createReloopHttpHandler({ reloop, getSecret: () => secret });
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const body = Buffer.concat(chunks);
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const subpath = url.pathname.replace(/^\/api\/internal\/reloop/, "") || "/";
+    const headers = new Headers();
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (typeof v === "string") headers.set(k, v);
+    }
+    const response = await handler(
+      new Request(`http://127.0.0.1${url.pathname}${url.search}`, {
+        method: req.method,
+        headers,
+        body: req.method === "GET" || req.method === "HEAD" ? undefined : body,
+      }),
+      subpath,
+    );
+    res.statusCode = response.status;
+    response.headers.forEach((v, k) => res.setHeader(k, v));
+    res.end(Buffer.from(await response.arrayBuffer()));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  const baseUrl = `http://127.0.0.1:${port}/api/internal/reloop`;
+  const repoDir = mkdtempSync(join(tmpdir(), "reloop-multirepo-"));
+  const binPath = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "reloop.mjs");
+  t.after(() => {
+    server.close();
+    rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  const ts = String(Math.floor(Date.now() / 1000));
+  const callHttp = async (method: string, path: string, bodyObj: unknown) => {
+    const body = JSON.stringify(bodyObj);
+    const sig = signReloopRequest({ secret, ts, method, pathAndQuery: path, actor: "agent:test", body });
+    return handler(
+      new Request(`${baseUrl}${path}`, {
+        method,
+        headers: {
+          "content-type": "application/json",
+          [RELOOP_TS_HEADER]: ts,
+          [RELOOP_SIG_HEADER]: sig,
+          [RELOOP_ACTOR_HEADER]: "agent:test",
+        },
+        body,
+      }),
+      path,
+    );
+  };
+
+  const issue = await reloop.reportStrict({
+    kind: "runtime_bug",
+    domain: "billing",
+    area: "api",
+    code: "billing.api.http_fixrepo",
+    title: "HTTP fixRepo test",
+  });
+
+  const wsPatch = await callHttp("PATCH", `/issues/${issue.id}`, { fixRepo: "   " });
+  assert.equal(wsPatch.status, 400);
+  assert.equal(((await wsPatch.json()) as { error: string }).error, "invalid_patch");
+
+  const badDeployRepo = await callHttp("POST", "/deploy", { revision: "rev-1", repo: "   " });
+  assert.equal(badDeployRepo.status, 400);
+  assert.equal(((await badDeployRepo.json()) as { error: string }).error, "invalid_payload");
+
+  // resolveRepoName precedence: explicit > manifest > git basename > undefined
+  assert.equal(resolveRepoName("explicit-repo", { repo: "manifest-repo" }, repoDir), "explicit-repo");
+  assert.equal(resolveRepoName(undefined, { repo: "manifest-repo" }, repoDir), "manifest-repo");
+
+  const gitExec = (args: string[]) =>
+    execFileSync("git", args, { cwd: repoDir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  gitExec(["init", "-b", "main"]);
+  gitExec(["config", "user.email", "test@example.com"]);
+  gitExec(["config", "user.name", "Reloop Test"]);
+  writeFileSync(join(repoDir, ".reloop.json"), JSON.stringify({ repo: "sat-repo" }));
+  writeFileSync(join(repoDir, "a.txt"), "base\n");
+  gitExec(["add", "."]);
+  gitExec(["commit", "-m", "chore: base"]);
+  const baseSha = gitExec(["rev-parse", "HEAD"]);
+  writeFileSync(join(repoDir, "a.txt"), "fix\n");
+  gitExec(["add", "."]);
+  gitExec(["commit", "-m", `fix: patch\n\nReloop-Fixes: ${issue.id}`]);
+  const fixSha = gitExec(["rev-parse", "HEAD"]);
+
+  // Backfill test: pre-record fixCommit without fixRepo
+  await reloop.update(
+    issue.id,
+    { status: "triaged", fixCommit: fixSha },
+    { actor: "agent:test", actorType: "agent" },
+  );
+
+  const runCli = async (args: string[]) => {
+    const { stdout } = await execFileAsync(process.execPath, [binPath, ...args], {
+      cwd: repoDir,
+      encoding: "utf8",
+      env: { ...process.env, RELOOP_URL: baseUrl, RELOOP_SECRET: secret },
+    });
+    return JSON.parse(stdout) as Record<string, unknown>;
+  };
+
+  // sync --push backfills fixRepo from .reloop.json manifest when fixCommit already matches
+  const pushRes = (await runCli(["sync", "--push", "--range", `${baseSha}..HEAD`])) as {
+    repo: string;
+    synced: Array<{ id: string; fixRepo?: string }>;
+  };
+  assert.equal(pushRes.repo, "sat-repo");
+  assert.deepEqual(pushRes.synced, [{ id: issue.id, fixCommit: fixSha, fixRepo: "sat-repo" }]);
+  assert.equal((await reloop.getById(issue.id))?.fixRepo, "sat-repo");
+
+  // list --fix-repo filters cleanly
+  const listRes = (await runCli(["list", "--fix-repo", "sat-repo"])) as { items: Array<{ id: string }> };
+  assert.deepEqual(listRes.items.map((x) => x.id), [issue.id]);
+
+  // Explicit --repo overrides manifest during deploy (does not close sat-repo via commit match when trailer omitted)
+  const otherIssue = await reloop.reportStrict({
+    kind: "runtime_bug",
+    domain: "billing",
+    area: "api",
+    code: "billing.api.other_repo",
+    title: "Other repo issue",
+  });
+  await reloop.update(
+    otherIssue.id,
+    { status: "triaged", fixCommit: fixSha, fixRepo: "other-repo" },
+    { actor: "agent:test", actorType: "agent" },
+  );
+  const deployRes = (await runCli(["sync", "--deploy", fixSha, "--repo", "sat-repo"])) as {
+    repo: string;
+    resolved: Array<{ id: string }>;
+  };
+  assert.equal(deployRes.repo, "sat-repo");
+  assert.deepEqual(deployRes.resolved.map((x) => x.id), [issue.id]);
+  assert.equal((await reloop.getById(otherIssue.id))?.status, "triaged");
+
+  // set --fix-repo sets and --fix-repo "" clears
+  const setRes = (await runCli(["set", otherIssue.id, "--fix-repo", "manual-repo"])) as {
+    item: { fixRepo?: string };
+  };
+  assert.equal(setRes.item.fixRepo, "manual-repo");
+  const clearRes = (await runCli(["set", otherIssue.id, "--fix-repo", ""])) as {
+    item: { fixRepo?: string };
+  };
+  assert.equal(clearRes.item.fixRepo, undefined);
 });

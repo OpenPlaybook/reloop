@@ -1,6 +1,7 @@
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 export type ReloopProjectConfig = {
   name: string;
@@ -11,6 +12,7 @@ export type ReloopProjectConfig = {
 
 export type ReloopRepoManifest = {
   project?: string;
+  repo?: string;
   url?: string;
   secretEnv?: string;
   telemetryPaths?: string[];
@@ -132,4 +134,29 @@ export function resolveTargetProjects(options: {
   throw new Error(
     "Cannot determine target project. Run inside a repo with .reloop.json, pass --project <name>, or set RELOOP_URL/RELOOP_SECRET.",
   );
+}
+
+export function resolveRepoName(
+  explicitRepo?: string,
+  manifest?: ReloopRepoManifest | null,
+  cwd = process.cwd(),
+): string | undefined {
+  const explicit = explicitRepo?.trim();
+  if (explicit) return explicit;
+  const fromManifest = manifest?.repo?.trim();
+  if (fromManifest) return fromManifest;
+  try {
+    const topLevel = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+    if (topLevel) {
+      const name = basename(topLevel).trim();
+      if (name) return name;
+    }
+  } catch {
+    // Best-effort fallback when running outside a git repository.
+  }
+  return undefined;
 }

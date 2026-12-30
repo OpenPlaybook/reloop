@@ -388,7 +388,9 @@ export function createReloop<
         ...(nextAssignee !== undefined ? { assignee: nextAssignee } : {}),
         ...(nextResolvedAt !== undefined ? { resolvedAt: nextResolvedAt } : {}),
         ...(nextExpiresAt !== undefined ? { expiresAt: nextExpiresAt } : {}),
-        ...(clearResolutionFields ? { fixCommit: null, resolvedRevision: null, resolutionNote: "" } : {}),
+        ...(clearResolutionFields
+          ? { fixCommit: null, fixRepo: null, resolvedRevision: null, resolutionNote: "" }
+          : {}),
         pushSample: sample,
         maxSamples: limits.maxSamples,
         ...(eventKey ? { pushEventKey: eventKey, maxEventKeys: limits.maxEventKeys } : {}),
@@ -495,6 +497,7 @@ export function createReloop<
       ...(query?.source ? { source: query.source } : {}),
       ...(query?.metaScope ? { metaScope: query.metaScope } : {}),
       ...(query?.revision?.trim() ? { revision: query.revision.trim() } : {}),
+      ...(query?.fixRepo?.trim() ? { fixRepo: query.fixRepo.trim() } : {}),
       ...(validSince ? { since: validSince } : {}),
       ...(query?.q?.trim() ? { q: query.q.trim() } : {}),
       ...(query?.refs ? { refs: normalizeRecordMap(query.refs) } : {}),
@@ -588,6 +591,12 @@ export function createReloop<
         : patch.fixCommit !== undefined
           ? patch.fixCommit.trim() || null
           : undefined;
+    const fixRepo =
+      patch.fixRepo === null
+        ? null
+        : patch.fixRepo !== undefined
+          ? clipString(patch.fixRepo, 120, { redact: false }).value || null
+          : undefined;
     const resolutionNote =
       patch.resolutionNote !== undefined ? clipString(patch.resolutionNote, 500, redactOptions).value : undefined;
 
@@ -675,6 +684,7 @@ export function createReloop<
       status: nextStatus,
       ...(logNote ? { note: logNote } : {}),
       ...(fixCommit ? { commit: fixCommit } : {}),
+      ...(fixRepo ? { repo: fixRepo } : {}),
       ...(resolvedRevision ? { revision: resolvedRevision } : {}),
     };
 
@@ -685,6 +695,7 @@ export function createReloop<
       expiresAt,
       ...(resolutionNote !== undefined ? { resolutionNote } : {}),
       ...(fixCommit !== undefined ? { fixCommit } : {}),
+      ...(fixRepo !== undefined ? { fixRepo } : {}),
       ...(resolvedRevision !== undefined ? { resolvedRevision } : {}),
       ...(preFixRevisions ? { preFixRevisions } : {}),
       pushTriageEntry: logEntry,
@@ -822,6 +833,7 @@ export function createReloop<
     if (!revision) {
       throw new ReloopError("invalid_revision", 400);
     }
+    const repo = clipString(input.repo, 120, { redact: false }).value || undefined;
     const commits = Array.isArray(input.commits)
       ? input.commits
           .map((c) => (typeof c === "string" ? c.trim().toLowerCase() : ""))
@@ -851,7 +863,7 @@ export function createReloop<
       const explicitFix = fixes.get(doc.id);
       if (explicitFix) {
         matchedCommit = explicitFix;
-      } else if (doc.fixCommit) {
+      } else if (doc.fixCommit && (!repo || !doc.fixRepo || doc.fixRepo === repo)) {
         const fc = doc.fixCommit.trim().toLowerCase();
         if (fc.length >= 7 && commits.some((c) => c === fc || c.startsWith(fc) || fc.startsWith(c))) {
           matchedCommit = doc.fixCommit.trim();
@@ -866,6 +878,7 @@ export function createReloop<
         {
           status: "resolved",
           fixCommit: matchedCommit,
+          ...(repo ? { fixRepo: repo } : {}),
           resolvedRevision: revision,
         },
         ctx,
@@ -875,7 +888,7 @@ export function createReloop<
       }
     }
 
-    return { ok: true, revision, resolved, skipped };
+    return { ok: true, revision, ...(repo ? { repo } : {}), resolved, skipped };
   }
 
   async function prune(now?: Date): Promise<number> {

@@ -31,6 +31,7 @@ export function matchesMemoryFilter(doc: IssueRecord, filter: StoreQueryFilter):
   if (filter.code && doc.code !== filter.code) return false;
   if (filter.codePrefix && !doc.code.startsWith(filter.codePrefix)) return false;
   if (filter.fingerprint && doc.fingerprint !== filter.fingerprint) return false;
+  if (filter.fixRepo && doc.fixRepo !== filter.fixRepo) return false;
   if (filter.source && doc.source !== filter.source) return false;
   if (filter.metaScope && doc.meta?.scope !== filter.metaScope) return false;
   if (filter.assignee && doc.assignee?.id !== filter.assignee) return false;
@@ -79,6 +80,8 @@ export function applyRecordPatch(doc: IssueRecord, patch: StorePatchInput): void
   if (patch.resolutionNote !== undefined) doc.resolutionNote = patch.resolutionNote;
   if (patch.fixCommit === null) delete doc.fixCommit;
   else if (patch.fixCommit !== undefined) doc.fixCommit = patch.fixCommit;
+  if (patch.fixRepo === null) delete doc.fixRepo;
+  else if (patch.fixRepo !== undefined) doc.fixRepo = patch.fixRepo;
   if (patch.resolvedRevision === null) delete doc.resolvedRevision;
   else if (patch.resolvedRevision !== undefined) doc.resolvedRevision = patch.resolvedRevision;
   if (patch.preFixRevisions !== undefined) doc.preFixRevisions = [...patch.preFixRevisions];
