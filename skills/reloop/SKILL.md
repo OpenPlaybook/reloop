@@ -13,7 +13,7 @@ description: Query and report live production issues, triage/assign/claim across
 
 ## 1. Standard 5-Step Agent SOP
 
-1. **Check before acting**: Inspect `reloop show <id>` + recent commits/issues (default last few hours–24h, or since fix deploy timestamp `T₀`) to rule out noise (user preconditions / 4xx) or already-fixed issues.
+1. **Check before acting**: In Agent conversations, live Reloop queries serve **real-time operational diagnostics and recent feedback** (not 30d archival analytics). Inspect `reloop show <id>` + recent commits/issues (default last few hours–24h, or since `T₀_effective` = deploy cutover timestamp + new `appRevision`) to rule out noise (user preconditions / 4xx) or already-fixed issues.
 2. **Claim ownership**: Run `reloop set <id> --claim --note "Investigating"` so sibling agents and the admin UI see `处理中`.
 3. **Fix with trailer**: Include `Reloop-Fixes: <id>` in your commit message footer. On `main` push, `reloop sync --push` marks `triaged + fixCommit` (`已修待上线`); after production deploy, `reloop sync --deploy` marks `resolved + resolvedRevision`.
 4. **Unblock live affected objects**: Fixing code only prevents future failures. After deploy, if `samples[].refs` point to live stuck objects (e.g. `resourceId`), inspect their live state: never overwrite subsequent user edits; if still stuck and safely recoverable via an idempotent zero-overwrite path, recover and verify before closing; otherwise pause and hand the admin a ready-to-confirm recovery plan.
@@ -27,14 +27,21 @@ reloop status --all                             # Configured projects + cross-pr
 reloop list --owner none                        # Unassigned queue (for triage agents)
 reloop list --owner me                          # Assigned to current $ANTIGRAVITY_CONVERSATION_ID
 reloop list --code "agent.*" --sort count
-reloop list --since 24h                         # Default recent check (hours–24h; or pass ISO deploy time T₀ for post-fix verification)
-reloop list --ref resourceId=<id>               # History for a specific resource (add --since <window> only for an explicit business cycle)
+reloop list --since 24h                         # Default recent check (hours–24h; or pass ISO T₀_effective for post-fix verification)
+reloop list --ref resourceId=<id>               # History for a specific resource (add --since only for a narrow recovery runbook gate)
 reloop list --fix-repo <repo>                   # Fixes pending deploy for a specific repo
 reloop list --all --scope sdk                   # Cross-project SDK evolution sweep
 reloop show <id>
 ```
 
-For "recent" triage or post-fix recurrence checks, default `--since` (`<N>m|<N>h|<N>d|ISO`) to the last few hours–24h or the fix deploy timestamp `T₀`, strictly separating pre- vs post-`T₀` occurrences instead of pulling 7d averages; keep explicit business-cycle windows (e.g. 7-day affected exam recovery) intact when required by domain runbooks.
+In day-to-day Agent conversations, live Reloop queries serve **real-time operational diagnostics and recent feedback** (not 30d archival analytics). Default `--since` (`<N>m|<N>h|<N>d|ISO`) to **last few hours–24h** or **`T₀_effective`** (deploy cutover timestamp + new `appRevision`, never raw `git commit` time, to avoid CI build lag and pre-fix stragglers), expanding gradually only if sparse or to cover expected recurrence / the last active traffic peak — never defaulting to 14d/30d. Strictly separate pre- vs post-`T₀_effective` occurrences instead of pulling multi-day averages.
+
+Short-window honesty (2–3h / 7–8h post-fix):
+- **Diurnal / workday traffic comparability**: School/production traffic (`ai.rdfz.cn`, `boxue.openplays.cn`) is strongly diurnal and workday-driven — never compare an overnight/weekend trough (e.g. 22:00–06:00) against a workday school peak; align Before/After baselines to comparable time-of-day/traffic.
+- **Pulse / low-frequency paths**: For pulse operations (e.g. grading exams where 2–8h may have 0 live exams), verify immediately via offline benchmarks/replay (`grading-lab`) and evaluate live prod by **event count** rather than wall-clock hours.
+- **Intermittent bugs**: Report `Xh` zero-recurrence honestly against prior frequency (e.g. `"0 recurrences in 7h post-deploy on <appRevision>; prior rate ~Y/day"`).
+
+Explicit domain recovery windows (e.g. 7-day affected exam `rid` unblocking after a grading hotfix) are **narrow operational recovery runbook gates**, not general live-data query defaults.
 
 `--owner` accepts `me`, `none`, `any`, `claimed`, an agent ID (`agent:classifier`), or a ref URI (`conversation://...`). `--code` supports trailing `*` prefix matching. Drill down into logs/DB/NAS via `drilldownHints` **only** when `samples[].metadata` is insufficient.
 
@@ -75,7 +82,7 @@ reloop sync --deploy [<rev>] [--depth 50] [--repo <name>] [--dry-run]
 - Feature branches are skipped by `reloop sync --push` unless `--force` or `--range` is passed; `POST /deploy` resolves explicit `Reloop-Fixes` matches (stamping `repo` onto `fixRepo`) and only resolves existing `fixCommit` prefix matches when `!input.repo || !doc.fixRepo || doc.fixRepo === input.repo` so satellite repo fixes are never closed prematurely by another repo's deploy.
 - Pre-fix straggler events carrying an older `appRevision` do not falsely reopen; genuine recurrences on the new revision reopen automatically (clearing `claimedAt`, `fixCommit`, `fixRepo`, `resolvedRevision`, and `resolutionNote` while keeping `assignee`).
 - Agents cannot mark `protectedKinds` (e.g. `user_feedback`) as `ignored` (`403`).
-- Retention is automatic via `expiresAt`: `resolved` 30d, closed `meta_feedback` 14d, `ignored` business issues 30d after `lastSeenAt`.
+- Retention is automatic via `expiresAt` (`resolved` 30d, closed `meta_feedback` 14d, `ignored` business issues 30d after `lastSeenAt`) — these are **infrastructure storage TTL policies**, strictly decoupled from Agent diagnostic lookup windows (hours–24h / `T₀_effective`).
 
 ## 5. Meta-Reflection (`reloop meta`)
 

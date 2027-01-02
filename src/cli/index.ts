@@ -213,7 +213,7 @@ Usage:
               [--status <unresolved|open|triaged|resolved|ignored|all>]
               [--owner <me|none|any|claimed|id|ref>] [--scope <host|sdk>]
               [--ref key=val ...] [--revision <sha>] [--fix-repo <name>]
-              [--since <7d|24h|ISO>] [--q <text>] [--sort <recent|count>]
+              [--since <24h|7d|ISO>] [--q <text>] [--sort <recent|count>]
               [--page N] [--limit N] [--all] [--project <name>]
   reloop show <id> [--project <name>]
   reloop set <id> [--status <open|triaged|resolved|ignored>]
