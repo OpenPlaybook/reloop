@@ -13,7 +13,7 @@ description: Query and report live production issues, triage/assign/claim across
 
 ## 1. Standard 5-Step Agent SOP
 
-1. **Check before acting**: Inspect `reloop show <id>` + recent commits to rule out noise (user preconditions / 4xx) or already-fixed issues.
+1. **Check before acting**: Inspect `reloop show <id>` + recent commits/issues (default last few hours–24h, or since fix deploy timestamp `T₀`) to rule out noise (user preconditions / 4xx) or already-fixed issues.
 2. **Claim ownership**: Run `reloop set <id> --claim --note "Investigating"` so sibling agents and the admin UI see `处理中`.
 3. **Fix with trailer**: Include `Reloop-Fixes: <id>` in your commit message footer. On `main` push, `reloop sync --push` marks `triaged + fixCommit` (`已修待上线`); after production deploy, `reloop sync --deploy` marks `resolved + resolvedRevision`.
 4. **Unblock live affected objects**: Fixing code only prevents future failures. After deploy, if `samples[].refs` point to live stuck objects (e.g. `resourceId`), inspect their live state: never overwrite subsequent user edits; if still stuck and safely recoverable via an idempotent zero-overwrite path, recover and verify before closing; otherwise pause and hand the admin a ready-to-confirm recovery plan.
@@ -27,11 +27,14 @@ reloop status --all                             # Configured projects + cross-pr
 reloop list --owner none                        # Unassigned queue (for triage agents)
 reloop list --owner me                          # Assigned to current $ANTIGRAVITY_CONVERSATION_ID
 reloop list --code "agent.*" --sort count
-reloop list --ref resourceId=<id> --since 7d
+reloop list --since 24h                         # Default recent check (hours–24h; or pass ISO deploy time T₀ for post-fix verification)
+reloop list --ref resourceId=<id>               # History for a specific resource (add --since <window> only for an explicit business cycle)
 reloop list --fix-repo <repo>                   # Fixes pending deploy for a specific repo
 reloop list --all --scope sdk                   # Cross-project SDK evolution sweep
 reloop show <id>
 ```
+
+For "recent" triage or post-fix recurrence checks, default `--since` (`<N>m|<N>h|<N>d|ISO`) to the last few hours–24h or the fix deploy timestamp `T₀`, strictly separating pre- vs post-`T₀` occurrences instead of pulling 7d averages; keep explicit business-cycle windows (e.g. 7-day affected exam recovery) intact when required by domain runbooks.
 
 `--owner` accepts `me`, `none`, `any`, `claimed`, an agent ID (`agent:classifier`), or a ref URI (`conversation://...`). `--code` supports trailing `*` prefix matching. Drill down into logs/DB/NAS via `drilldownHints` **only** when `samples[].metadata` is insufficient.
 
